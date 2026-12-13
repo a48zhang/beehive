@@ -1,14 +1,14 @@
 # Beehive
 
-Beehive 是基于 Rust 构建的本地常驻 Pi Agent 运行时与 QQ 通道套件，由两个独立守护进程和一个共享协议库组成：
+Beehive 是用 Rust 构建的会话运行时与 QQ 通道套件。V2 的 `beehive` 在持久化会话中执行 Pi 或 OpenAI 兼容引擎，使用 SQLite 或 Cloudflare D1/R2 存储。`pi-qq` 通过原有消息 RPC 与 V2 或 V1 运行时通信。
 
-```text
-QQ ↔ pi-qq.service ── JSON-RPC 2.0 ── pi-runtime.service ↔ Pi RPC 子进程
-          │                                  │
-      QQ 收件箱/回发状态                  任务队列/调度/会话
-          └────────── pi-channel-core ────────┘
-                 共享协议、客户端与服务工具
+```bash
+cargo build --workspace --release --locked
+./target/release/beehive init --port 8790
+./target/release/beehive serve
 ```
+
+V2 的配置、会话命令、QQ 接入和 V1 切换见 [V2 运行时指南](docs/v2.md)。
 
 仓库地址：[a48zhang/beehive](https://github.com/a48zhang/beehive)
 
@@ -17,6 +17,12 @@ QQ ↔ pi-qq.service ── JSON-RPC 2.0 ── pi-runtime.service ↔ Pi RPC �
 ```text
 Cargo.toml                       Workspace 配置与统一依赖版本
 crates/
+  beehive-app/                   V2 CLI 与 QQ 兼容的 HTTP 消息服务
+  beehive-core/                  会话、事件、租约、引擎和存储接口
+  beehive-worker/                会话执行和租约调度
+  beehive-engine/                Pi 和 OpenAI 兼容引擎
+  beehive-sqlite/                SQLite 会话存储与本地文件 blob
+  beehive-cloud/                 Cloudflare 存储客户端
   pi-runtime/                    Pi 运行时守护进程与 CLI（pi-runtime）
     src/                         Pi 子进程生命周期、SQLite 队列、心跳、定时调度、HTTP/RPC
     tests/                       基于模拟 RPC peer 的集成测试
@@ -32,7 +38,9 @@ crates/
 scripts/
   check.sh                       执行 rustfmt、Clippy 与全量测试
   test.sh                        编译测试二进制并运行跨进程集成测试
+cloudflare/                      Cloudflare Worker 与 D1/R2 配置
 docs/
+  v2.md                          Beehive V2 运行时指南
   runtime.md                     pi-runtime 配置、CLI、HTTP/RPC 接口与调度说明
   qq-native.md                   pi-qq 配置、Hermes 迁移、状态流转与运维说明
 ```
@@ -41,10 +49,10 @@ docs/
 
 ## 构建与测试
 
-环境要求：Linux、Rust 1.88+；运行 `pi-runtime` 需已安装并完成认证的 Pi（1.5.2+）与 Node.js（22.19+）。
+环境要求：Linux、Rust 1.88+；使用 Pi 引擎或运行 `pi-runtime` 需已安装并完成认证的 Pi（1.5.2+）与 Node.js（22.19+）。
 
 ```bash
-# 编译 Release 二进制（产出 target/release/pi-runtime 与 target/release/pi-qq）
+# 编译 Release 二进制（产出 beehive、pi-qq 和 pi-runtime）
 cargo build --workspace --release --locked
 
 # 单独编译或查看状态
@@ -60,9 +68,11 @@ cargo run -p pi-qq -- status
 
 > 注：集成测试通过 `--all-features` 启用 `test-peer` 模拟网关与假 Pi 进程；日常生产编译请直接使用上面的 `cargo build --workspace --release --locked`。
 
-## 部署与升级
+运行 `scripts/test.sh` 时可设置 `PI_RUNTIME_REAL_PI_BIN` 为已安装的 Pi 可执行文件路径，以额外运行使用本地模拟模型的 Pi 扩展协议测试。
 
-两个服务默认以用户级 systemd 单元运行，仅监听本机回环地址：
+## V1 与 QQ 部署和升级
+
+V1 的 `pi-runtime` 与 `pi-qq` 支持用户级 systemd 单元，仅监听本机回环地址：
 
 | 服务 | systemd 单元 | 默认数据目录 | 本机监听端点 |
 | :--- | :--- | :--- | :--- |

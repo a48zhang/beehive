@@ -22,17 +22,21 @@ impl<'a> ControlCommand<'a> {
 }
 
 impl Rpc {
+    /// Invoke a Pi control command without routing it through the agent.
+    pub async fn execute_control(&mut self, message: &str) -> Option<Result<String>> {
+        let command = ControlCommand::parse(message)?;
+        Some(self.apply_control(command).await)
+    }
+
     pub(super) async fn run_control(
         &mut self,
         command: ControlCommand<'_>,
         task: &Task,
         store: &Store,
     ) -> Result<String> {
-        if let ControlCommand::New(arguments) = command {
-            ensure!(arguments.is_empty(), "用法：/new");
+        if matches!(command, ControlCommand::New(_)) {
             // Do not load the old session just to discard it: it may be broken.
-            let response = self.request("new_session", json!({})).await?;
-            ensure!(response["cancelled"] != true, "New session cancelled");
+            let reply = self.apply_control(command).await?;
             self.channel = None;
             if self.managed.is_some() {
                 self.checkpoint_control(&task.channel).await?;
@@ -46,10 +50,19 @@ impl Rpc {
                 )?;
             }
             self.channel = Some(task.channel.clone());
-            return Ok("已新建会话。".into());
+            return Ok(reply);
         }
 
         self.select_channel(&task.channel, store).await?;
+        let should_checkpoint = !matches!(command, ControlCommand::Model(""));
+        let reply = self.apply_control(command).await?;
+        if should_checkpoint {
+            self.checkpoint_control(&task.channel).await?;
+        }
+        Ok(reply)
+    }
+
+    async fn apply_control(&mut self, command: ControlCommand<'_>) -> Result<String> {
         match command {
             ControlCommand::Model(arguments) => {
                 let state = self.request("get_state", json!({})).await?;
@@ -111,7 +124,6 @@ impl Rpc {
                     json!({"provider":model["provider"],"modelId":model["id"]}),
                 )
                 .await?;
-                self.checkpoint_control(&task.channel).await?;
                 Ok(format!(
                     "已切换模型：{}/{}",
                     model["provider"].as_str().unwrap(),
@@ -125,7 +137,6 @@ impl Rpc {
                 }
                 // Compaction may call the provider, but never enters prompt/run.
                 let result = self.request("compact", fields).await?;
-                self.checkpoint_control(&task.channel).await?;
                 let before = result["tokensBefore"].as_u64();
                 let after = result["estimatedTokensAfter"].as_u64();
                 Ok(match (before, after) {
@@ -135,7 +146,12 @@ impl Rpc {
                     _ => "会话已压缩。".into(),
                 })
             }
-            ControlCommand::New(_) => unreachable!(),
+            ControlCommand::New(arguments) => {
+                ensure!(arguments.is_empty(), "用法：/new");
+                let response = self.request("new_session", json!({})).await?;
+                ensure!(response["cancelled"] != true, "New session cancelled");
+                Ok("已新建会话。".into())
+            }
         }
     }
 
@@ -151,8 +167,43 @@ impl Rpc {
             .active
             .clone()
             .context("Missing active Pi session")?;
-        let transcript = match tokio::fs::read_to_string(path).await {
-            Ok(text) => text,
+        let transcript = self.read_checkpoint_file(&path).await?;
+        let managed = self.managed.as_mut().unwrap();
+        managed.dirty = true;
+        // A control confirmation is not a model-generated memory turn.
+        managed.backend.save(channel, &transcript, None).await?;
+        managed.dirty = false;
+        Ok(())
+    }
+
+    /// Read Pi's native snapshot from the private directory owned by this run.
+    pub async fn native_checkpoint(&mut self, session_dir: &Path) -> Result<Vec<u8>> {
+        let path = self.native_session_file(session_dir).await?;
+        Ok(self.read_checkpoint_file(&path).await?.into_bytes())
+    }
+
+    pub async fn native_session_file(&mut self, session_dir: &Path) -> Result<PathBuf> {
+        let state = self.request("get_state", json!({})).await?;
+        let path = PathBuf::from(
+            state["sessionFile"]
+                .as_str()
+                .context("Pi returned no session file")?,
+        );
+        ensure!(
+            path.parent() == Some(session_dir),
+            "Pi session path outside execution directory"
+        );
+        Ok(path)
+    }
+
+    async fn read_checkpoint_file(&mut self, path: &Path) -> Result<String> {
+        if self.ephemeral
+            && let Ok(metadata) = tokio::fs::symlink_metadata(path).await
+        {
+            ensure!(metadata.is_file(), "Pi session path must be a regular file");
+        }
+        match tokio::fs::read_to_string(path).await {
+            Ok(text) => Ok(text),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 // Pi lazily creates files only after a conversation starts. Build
                 // a valid v3 snapshot from native state/entries for Mem0 instead
@@ -172,16 +223,10 @@ impl Rpc {
                     transcript.push_str(&serde_json::to_string(entry)?);
                     transcript.push('\n');
                 }
-                transcript
+                Ok(transcript)
             }
-            Err(error) => return Err(error.into()),
-        };
-        let managed = self.managed.as_mut().unwrap();
-        managed.dirty = true;
-        // A control confirmation is not a model-generated memory turn.
-        managed.backend.save(channel, &transcript, None).await?;
-        managed.dirty = false;
-        Ok(())
+            Err(error) => Err(error.into()),
+        }
     }
 }
 

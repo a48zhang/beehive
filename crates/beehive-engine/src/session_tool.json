@@ -1,0 +1,17 @@
+{
+  "type": "object",
+  "required": ["operation"],
+  "additionalProperties": false,
+  "properties": {
+    "operation": {
+      "type": "string",
+      "enum": ["create", "send", "read", "list", "wake", "wait", "reply"]
+    },
+    "session_id": {"type": "string", "description": "ID of the target session. For read/list, defaults to the current session."},
+    "fork_at": {"type": "integer", "description": "Optional exact parent revision to inherit when creating a child. Omit to start a fresh child."},
+    "after": {"type": "integer", "description": "Read events after this sequence, default 0. Read returns at most 32 events."},
+    "text": {"type": "string", "description": "Message for send/reply, or the reason for wake."},
+    "due_at": {"type": "integer", "description": "Unix time in milliseconds for wake/wait. Wake defaults to now. Wait without a time yields until a message or wake arrives."},
+    "task_id": {"type": "string", "description": "Waiting task to finish when using reply. The default is the task that triggered this turn."}
+  }
+}

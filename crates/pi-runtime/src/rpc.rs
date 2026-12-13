@@ -7,6 +7,8 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
+    ffi::OsString,
+    future::Future,
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::Stdio,
@@ -54,6 +56,15 @@ pub struct Rpc {
     healthy: bool,
     managed: Option<ManagedSessions>,
     observation: Observation,
+    ephemeral: bool,
+}
+
+/// Extra resources for a single execution, owned by its caller.
+pub struct EphemeralOptions {
+    pub session_dir: PathBuf,
+    pub extensions: Vec<PathBuf>,
+    pub environment: Vec<(OsString, OsString)>,
+    pub append_system_prompt: String,
 }
 
 struct ManagedSessions {
@@ -67,7 +78,7 @@ impl Rpc {
     pub async fn start(config: &Config, home: &Path) -> Result<Self> {
         match Mem0::from_env()? {
             Some(backend) => Self::start_managed(config, home, backend).await,
-            None => Self::start_inner(config, home, None, false).await,
+            None => Self::start_inner(config, home, None, false, None).await,
         }
     }
 
@@ -81,7 +92,12 @@ impl Rpc {
             active: None,
             dirty: false,
         };
-        Self::start_inner(config, home, Some(managed), false).await
+        Self::start_inner(config, home, Some(managed), false, None).await
+    }
+
+    /// Start an isolated Pi process without enabling legacy session storage.
+    pub async fn start_ephemeral(config: &Config, options: &EphemeralOptions) -> Result<Self> {
+        Self::start_inner(config, &options.session_dir, None, false, Some(options)).await
     }
 
     async fn start_inner(
@@ -89,11 +105,15 @@ impl Rpc {
         home: &Path,
         managed: Option<ManagedSessions>,
         observer: bool,
+        ephemeral: Option<&EphemeralOptions>,
     ) -> Result<Self> {
-        let session_dir = managed.as_ref().map_or_else(
+        let mut session_dir = managed.as_ref().map_or_else(
             || home.join("sessions"),
             |value| value.scratch.path().to_owned(),
         );
+        if let Some(options) = ephemeral {
+            session_dir.clone_from(&options.session_dir);
+        }
         let mut command = Command::new(&config.pi);
         command
             .args([
@@ -164,6 +184,15 @@ impl Rpc {
                     managed.scratch.path().join("recall.json"),
                 );
         }
+        if let Some(options) = ephemeral {
+            for extension in &options.extensions {
+                command.arg("--extension").arg(extension);
+            }
+            command
+                .arg("--append-system-prompt")
+                .arg(&options.append_system_prompt);
+            command.envs(options.environment.iter().cloned());
+        }
         // A separate process group permits terminating tool subprocesses on timeout.
         command.as_std_mut().process_group(0);
         // Do not confuse the new child with this interactive Pi session.
@@ -180,6 +209,7 @@ impl Rpc {
         let (tx, events) = mpsc::channel(128);
         let observation = Observation::default();
         let observed = observation.clone();
+        let ephemeral = ephemeral.is_some();
         let reader = tokio::spawn(async move {
             let mut input = BufReader::new(stdout);
             loop {
@@ -208,7 +238,14 @@ impl Rpc {
                                         | "extension_ui_request"
                                         | "auto_retry_end"
                                 ) || (kind == "message_end"
-                                    && event["message"]["role"] == "assistant");
+                                    && event["message"]["role"] == "assistant")
+                                    || (ephemeral
+                                        && matches!(
+                                            kind,
+                                            "message_end"
+                                                | "tool_execution_start"
+                                                | "tool_execution_end"
+                                        ));
                                 if relevant && tx.send(Ok(event)).await.is_err() {
                                     break;
                                 }
@@ -236,6 +273,7 @@ impl Rpc {
             healthy: true,
             managed,
             observation,
+            ephemeral,
         };
         if let Err(error) =
             tokio::time::timeout(Duration::from_secs(30), rpc.request("get_state", json!({})))
@@ -250,11 +288,27 @@ impl Rpc {
     }
 
     pub async fn start_observer(config: &Config, home: &Path) -> Result<Self> {
-        Self::start_inner(config, home, None, true).await
+        Self::start_inner(config, home, None, true, None).await
     }
 
     pub async fn inspect_prompt(&mut self, prompt: &str) -> Result<String> {
         self.run_prompt(prompt).await.map(|(text, _)| text)
+    }
+
+    /// Send a native RPC command and await its correlated response.
+    pub async fn command(&mut self, command: &str, fields: Value) -> Result<Value> {
+        self.request(command, fields).await
+    }
+
+    /// Run a prompt and await durable handling of each completed message and tool event.
+    pub async fn execute_prompt<F, Fut>(&mut self, prompt: &str, progress: F) -> Result<String>
+    where
+        F: FnMut(Value) -> Fut + Send,
+        Fut: Future<Output = Result<()>> + Send,
+    {
+        self.run_prompt_with_progress(prompt, progress)
+            .await
+            .map(|(text, _)| text)
     }
 
     pub fn pid(&self) -> Option<u32> {
@@ -472,6 +526,19 @@ impl Rpc {
     }
 
     async fn run_prompt(&mut self, message: &str) -> Result<(String, bool)> {
+        self.run_prompt_with_progress(message, |_| async { Ok(()) })
+            .await
+    }
+
+    async fn run_prompt_with_progress<F, Fut>(
+        &mut self,
+        message: &str,
+        mut progress: F,
+    ) -> Result<(String, bool)>
+    where
+        F: FnMut(Value) -> Fut + Send,
+        Fut: Future<Output = Result<()>> + Send,
+    {
         self.healthy = false;
         let request_id = id();
         self.send(&json!({"type":"prompt", "id":request_id, "message":message}))
@@ -485,6 +552,12 @@ impl Rpc {
         loop {
             let event = self.receive().await?;
             blocked |= self.deny_dialog(&event).await?;
+            if matches!(
+                event["type"].as_str(),
+                Some("tool_execution_start" | "tool_execution_end" | "message_end")
+            ) {
+                progress(event.clone()).await?;
+            }
             match event["type"].as_str() {
                 Some("response") if event["id"] == request_id => {
                     if event["success"] != true {
@@ -500,7 +573,7 @@ impl Rpc {
                     }
                     accepted = true;
                 }
-                Some("message_end") => {
+                Some("message_end") if event["message"]["role"] == "assistant" => {
                     last_message = event["message"].clone();
                 }
                 Some("agent_settled") => {
@@ -578,6 +651,18 @@ impl Rpc {
         self.reader.abort();
         if let Err(error) = self.checkpoint(None).await {
             tracing::error!(%error, "Cannot save partial Pi session during shutdown");
+        }
+    }
+}
+
+impl Drop for Rpc {
+    fn drop(&mut self) {
+        if self.ephemeral {
+            if let Some(pid) = self.child.id() {
+                // Cancellation can drop the run before async shutdown gets a turn.
+                unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
+            }
+            self.reader.abort();
         }
     }
 }
