@@ -1,7 +1,7 @@
 use super::{
     api::{Api, ApiError},
     config::Config,
-    gateway, protocol,
+    gateway, media, protocol,
     store::{Delivery, Store},
 };
 use anyhow::{Context, Result};
@@ -43,6 +43,7 @@ pub struct State {
     pub notify: Notify,
     pub status: Mutex<Status>,
     health_token: String,
+    media_dir: PathBuf,
 }
 fn lock(path: &Path) -> Result<File> {
     let file = OpenOptions::new()
@@ -104,6 +105,7 @@ async fn serve_with_api(home: PathBuf, config: Config, api: Api) -> Result<()> {
         api,
         runtime,
         health_token,
+        media_dir: home.join("outbox"),
         stop: CancellationToken::new(),
         notify: Notify::new(),
         status: Mutex::default(),
@@ -263,17 +265,55 @@ async fn process(state: &State, mut delivery: Delivery) -> Result<()> {
                 Ok(task) => {
                     delivery.attempts = 0;
                     if matches!(task.status.as_str(), "queued" | "running") {
-                        delivery.next_attempt = now + poll_seconds;
+                        if let Some(progress) = task.progress.as_deref()
+                            && !delivery.progress_started
+                        {
+                            // Reserve sequence 1 before the side effect. Uncertain
+                            // progress must not replay or prevent the final reply.
+                            delivery.progress_started = true;
+                            state.store.save(&delivery)?;
+                            let mut notice = delivery.clone();
+                            notice.chunks = vec![progress.to_string()];
+                            notice.images.clear();
+                            notice.sent = 0;
+                            notice.progress_started = false;
+                            match state.api.send(&notice, false).await {
+                                Ok(()) => delivery.progress_sent = true,
+                                Err(ApiError::Uncertain) => {
+                                    delivery.last_error = Some(
+                                        "Progress delivery uncertain; main task continues".into(),
+                                    )
+                                }
+                                Err(error) => {
+                                    delivery.progress_started = false;
+                                    defer(&mut delivery, error);
+                                }
+                            }
+                        }
+                        delivery.next_attempt = delivery.next_attempt.max(now + poll_seconds);
                     } else {
-                        let reply = if task.status == "succeeded" {
-                            task.result.unwrap_or_default()
+                        let budget = 5 - usize::from(delivery.progress_started);
+                        if task.status == "succeeded" {
+                            let reply = task.result.unwrap_or_default();
+                            let spool =
+                                state.media_dir.join(protocol::hash(&[&delivery.event.key]));
+                            (delivery.chunks, delivery.images) =
+                                media::prepare_with_budget(&reply, &spool, budget).await;
                         } else {
-                            format!(
-                                "任务状态：{}。未自动重试；请在 pi-runtime 中检查任务 {}。",
-                                task.status, task.id
-                            )
-                        };
-                        delivery.chunks = protocol::chunks(&reply);
+                            let reply = task
+                                .error
+                                .filter(|text| !text.trim().is_empty())
+                                .or_else(|| task.result.filter(|text| !text.trim().is_empty()))
+                                .unwrap_or_else(|| {
+                                    format!(
+                                        "任务状态：{}。未自动重试；请在 pi-runtime 中检查任务 {}。",
+                                        task.status, task.id
+                                    )
+                                });
+                            // Upstream errors are text, not instructions to read/upload local media.
+                            delivery.chunks = protocol::chunks_with_budget(&reply, budget);
+                            delivery.images.clear();
+                        }
                         delivery.phase = "reply".into();
                         delivery.next_attempt = now;
                     }
@@ -288,12 +328,17 @@ async fn process(state: &State, mut delivery: Delivery) -> Result<()> {
             if delivery.sent >= delivery.chunks.len() {
                 delivery.phase = "delivered".into();
                 state.store.save(&delivery)?;
+                cleanup_media(state, &delivery);
                 return Ok(());
             }
             // Persist uncertainty BEFORE crossing the external side-effect boundary.
             delivery.phase = "sending".into();
             state.store.save(&delivery)?;
-            match state.api.send(&delivery).await {
+            match state
+                .api
+                .send(&delivery, state.config.markdown_support)
+                .await
+            {
                 Ok(()) => {
                     delivery.sent += 1;
                     delivery.attempts = 0;
@@ -322,7 +367,19 @@ async fn process(state: &State, mut delivery: Delivery) -> Result<()> {
         tracing::warn!(event_key=%delivery.event.key,phase=%delivery.phase,"QQ delivery needs operator review");
     }
     state.store.save(&delivery)?;
+    if delivery.phase == "delivered" {
+        cleanup_media(state, &delivery);
+    }
     Ok(())
+}
+
+fn cleanup_media(state: &State, delivery: &Delivery) {
+    let spool = state.media_dir.join(protocol::hash(&[&delivery.event.key]));
+    if let Err(error) = fs::remove_dir_all(spool)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!("Could not remove delivered image spool");
+    }
 }
 
 #[cfg(test)]

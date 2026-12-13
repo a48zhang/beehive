@@ -11,7 +11,13 @@ pub struct Delivery {
     pub task_id: Option<String>,
     pub phase: String,
     pub chunks: Vec<String>,
+    #[serde(default)]
+    pub images: BTreeMap<usize, super::media::Attachment>,
     pub sent: usize,
+    #[serde(default)]
+    pub progress_started: bool,
+    #[serde(default)]
+    pub progress_sent: bool,
     pub attempts: u32,
     pub next_attempt: i64,
     pub last_error: Option<String>,
@@ -52,7 +58,10 @@ impl Store {
             task_id: None,
             phase: "pending".into(),
             chunks: vec![],
+            images: BTreeMap::new(),
             sent: 0,
+            progress_started: false,
+            progress_sent: false,
             attempts: 0,
             next_attempt: Utc::now().timestamp(),
             last_error: None,
@@ -161,7 +170,7 @@ impl Store {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         rows.into_iter().map(|s| {
             let d: Delivery = serde_json::from_str(&s)?;
-            Ok(serde_json::json!({"event_key":d.event.key,"task_id":d.task_id,"phase":d.phase,"sent_chunks":d.sent,"total_chunks":d.chunks.len(),"attempts":d.attempts,"last_error":d.last_error}))
+            Ok(serde_json::json!({"event_key":d.event.key,"task_id":d.task_id,"phase":d.phase,"sent_chunks":d.sent,"total_chunks":d.chunks.len(),"total_images":d.images.len(),"sent_images":d.images.keys().filter(|index| **index < d.sent).count(),"attempts":d.attempts,"last_error":d.last_error}))
         }).collect()
     }
     pub fn retry(&self, key: &str) -> Result<()> {

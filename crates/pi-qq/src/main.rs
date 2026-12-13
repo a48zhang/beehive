@@ -186,6 +186,7 @@ fn init(
         allowed_users: users,
         allowed_groups: vec![],
         poll_interval_ms: 1000,
+        markdown_support: false,
         hermes_home,
     };
     config.validate()?;

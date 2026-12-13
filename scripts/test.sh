@@ -3,6 +3,7 @@
 set -euo pipefail
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root"
+node --test "$root"/crates/pi-runtime/extension/*.test.mjs
 if [[ -z "${CARGO:-}" ]]; then
   CARGO="$(command -v cargo || true)"
   if [[ -z "$CARGO" && -x "$HOME/.cargo/bin/cargo" ]]; then CARGO="$HOME/.cargo/bin/cargo"; fi

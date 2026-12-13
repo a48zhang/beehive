@@ -17,7 +17,27 @@
 - **连接与鉴权**：自动缓存并刷新 Access Token（遇 401 自动刷新重试），内置 WSS Gateway Identify、Resume、心跳 ACK 检测与断线指数退避重连。
 - **精确白名单**：私聊用户必须匹配 `allowed_users`（OpenID）；群聊必须同时匹配 `allowed_groups`（`group_openid`）与发信人的 `allowed_users`（`member_openid`）。
 - **独立会话隔离**：按 `AppID + 场景(c2c/group) + 目标会话 + 发信人` 哈希生成独立的 `pi-runtime` channel，群内不同成员各自拥有独立上下文。
-- **持久化去重与分片回发**：事件写入 SQLite 收件箱后才推进 WSS Resume 游标；回发文本按单条最大 3,500 UTF-8 字节自动切分（最多 5 片，`msg_seq` 对应 `1..=5`）。
+- **持久化去重与分片回发**：事件写入 SQLite 收件箱后才推进 WSS Resume 游标；回发文本按单条最大 3,500 UTF-8 字节自动切分；文字与图片共用最多 5 条回复（`msg_seq` 对应 `1..=5`）。
+- **本地附件回发**：解析最终回复中的本地 Markdown 图片与独立 `MEDIA:` 行，私有暂存后上传 QQ `/files`，再发送 `msg_type=7`。支持 C2C 与群聊，独立于 `markdown_support`。
+
+### 发送图片或普通文件
+
+在最终回复中使用以下任一格式（绝对路径；`file://` URL 也支持）：
+
+```text
+![二维码](/tmp/wallet-qr.png)
+```
+
+```text
+MEDIA:/tmp/report.pdf
+```
+
+- PNG、JPEG、GIF、WebP 按图片发送，其余本地普通文件保留文件名作为附件上传。不在本地按扩展名或 10 MiB 拒绝；实际平台限制以 QQ API 为准。代码中的例子不会发送，远程 URL 不会被通道下载。
+- 先发文字，再发附件，共用 QQ 的五条回复额度；超额文字会标注截断。工具读取的文件不会自动外发。
+- 文件以 0600 权限暂存于 `outbox/<事件哈希>/`，支持重启续发；哈希仅用于暂存命名和去重，上传前不重新校验内容。暂存和 Base64 上传均分块处理。
+- 图片走 JSON（`file_type: 1`），普通文件走 multipart（`file_type: 4`）；均用 `srv_send_msg: false`，拿到新 `file_info` 后立即发送媒体消息。上传失败可重试，媒体发送超时/5xx 按 `uncertain` 处理。
+- 全部消息收到成功 ACK 才记为 `delivered` 并清理暂存副本，原文件不删除。
+- 旧投递记录缺少 `images` 字段时按纯文本加载，不会重新解析已经生成的历史分片或重发已完成记录。
 
 ## 1. 编译与初始化
 
@@ -65,6 +85,7 @@ service.lock       数据目录单实例锁
 | `health_port` | 本机健康与状态接口端口，默认 `8788` |
 | `allowed_users` | 允许访问的精确 `user_openid` / `member_openid` 列表（空列表拒绝所有请求） |
 | `allowed_groups` | 允许访问的精确 `group_openid` 列表（空列表禁用群聊响应） |
+| `markdown_support` | 启用原生 Markdown 回发，默认关闭。腾讯明确拒绝 Markdown 权限时，该分片按纯文本回发 |
 | `poll_interval_ms` | 轮询收件箱与任务状态的间隔（毫秒），默认 `1000`（范围 `500..=30000`） |
 | `hermes_home` | 可选的 Hermes 目录路径，用于检测同 AppID 进程冲突 |
 
@@ -92,6 +113,11 @@ journalctl --user -u pi-qq -f
 
 ## 3. 投递状态流转与手动重发
 
+### 长任务进度
+
+任务仍在运行且 `message.get` 返回 `progress` 时，通道最多回发一次纯文本进度，不将任务标为失败。进度使用 `msg_seq=1`，最终回复从 2 开始，使用剩余四条文字/图片额度。进度发送结果不明确时不重复发送，仍继续等待最终结果；服务重启保留这一游标。
+
+
 ```text
 pending → submitted → reply → sending → delivered
                                └→ uncertain（发送中途断连/5xx/进程退出）
@@ -107,6 +133,10 @@ pending → submitted → reply → sending → delivered
 ```bash
 pi-qq retry <EVENT_KEY> --allow-duplicate
 ```
+
+失败任务的上游错误正文会直接作为文本回发 QQ，不再仅提示“任务状态 failed，请去 runtime 检查”。错误文本不解析为本地图片上传指令；仍受 QQ 分片字节数和最多五条回复（含进度简报）的额度限制，截断时保留可见说明，完整错误可在 runtime 任务中查看。
+
+`/new`、`/model`、`/compact` 会交由 runtime 的内置控制命令分支直接执行 Pi RPC，不作为普通聊天消息发给模型。QQ 精确白名单及事件幂等规则不变，详见 [通道内置控制命令](runtime.md#通道内置控制命令)。
 
 ## 4. Runtime JSON-RPC 2.0 协议参考
 

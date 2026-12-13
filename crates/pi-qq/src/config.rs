@@ -19,6 +19,8 @@ pub struct Config {
     pub allowed_users: Vec<String>,
     pub allowed_groups: Vec<String>,
     pub poll_interval_ms: u64,
+    #[serde(default)]
+    pub markdown_support: bool,
     pub hermes_home: Option<PathBuf>,
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -192,6 +194,7 @@ mod tests {
             allowed_users: vec![],
             allowed_groups: vec![],
             poll_interval_ms: 1000,
+            markdown_support: false,
             hermes_home: None,
         };
         assert!(config.validate().is_ok());
@@ -224,6 +227,7 @@ mod tests {
             allowed_users: users,
             allowed_groups: vec![],
             poll_interval_ms: 1000,
+            markdown_support: false,
             hermes_home: Some(dir.path().to_path_buf()),
         };
         fs::write(

@@ -3,10 +3,13 @@ use super::{
     store::Delivery,
 };
 use anyhow::{Result, ensure};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use futures_util::{StreamExt as _, stream};
 use pi_channel_core::message_client::bounded_json;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 use thiserror::Error;
+use tokio::io::AsyncReadExt as _;
 use tokio::sync::Mutex;
 
 #[derive(Debug, Error)]
@@ -17,6 +20,8 @@ pub enum ApiError {
     Retryable,
     #[error("QQ send outcome unknown; manual review required")]
     Uncertain,
+    #[error("Local attachment is unavailable")]
+    InvalidMedia,
 }
 struct Token {
     value: Option<String>,
@@ -30,6 +35,12 @@ pub struct Api {
     token: Mutex<Token>,
     test: bool,
 }
+const MARKDOWN_PERMISSION_DENIED: i64 = 40_034_090;
+
+#[cfg(test)]
+#[path = "api_tests.rs"]
+mod tests;
+
 impl Api {
     pub fn new(credentials: Credentials) -> Result<Self> {
         Self::build(credentials, API_BASE.into(), TOKEN_URL.into(), false)
@@ -164,7 +175,7 @@ impl Api {
         }
         Err(ApiError::Retryable)
     }
-    pub async fn send(&self, delivery: &Delivery) -> Result<(), ApiError> {
+    pub async fn send(&self, delivery: &Delivery, markdown_support: bool) -> Result<(), ApiError> {
         let kind = if delivery.event.kind == "c2c" {
             "users"
         } else {
@@ -174,12 +185,175 @@ impl Api {
             "{}/v2/{}/{}/messages",
             self.api_base, kind, delivery.event.target
         );
+        if let Some(attachment) = delivery.images.get(&delivery.sent) {
+            let file_info = self
+                .upload_attachment(kind, &delivery.event.target, attachment)
+                .await?;
+            return self
+                .send_chunk(
+                    &url,
+                    &json!({
+                        "msg_type": 7,
+                        "media": {"file_info": file_info},
+                        "msg_id": delivery.event.message_id,
+                        "msg_seq": delivery.sent + 1 + usize::from(delivery.progress_started),
+                    }),
+                )
+                .await;
+        }
+        let text = &delivery.chunks[delivery.sent];
+        let message_id = &delivery.event.message_id;
+        let sequence = delivery.sent + 1 + usize::from(delivery.progress_started);
+        if markdown_support {
+            let markdown = json!({
+                "msg_type": 2,
+                "markdown": {"content": text},
+                "msg_id": message_id,
+                "msg_seq": sequence,
+            });
+            match self.send_chunk(&url, &markdown).await {
+                Err(ApiError::Rejected {
+                    code: MARKDOWN_PERMISSION_DENIED,
+                    ..
+                }) => {
+                    tracing::warn!("QQ refused Markdown permission; sending this segment as text");
+                }
+                result => return result,
+            }
+        }
+        let plain = json!({
+            "msg_type": 0,
+            "content": text,
+            "msg_id": message_id,
+            "msg_seq": sequence,
+        });
+        self.send_chunk(&url, &plain).await
+    }
+
+    /// Uploading with srv_send_msg=false has no visible send side effect. A failed
+    /// upload can be retried; only the subsequent /messages call is uncertain.
+    async fn upload_attachment(
+        &self,
+        kind: &str,
+        target: &str,
+        attachment: &super::media::Attachment,
+    ) -> Result<String, ApiError> {
+        let (file_type, name) = attachment.upload_name();
+        let (content_type, prefix, suffix) = if file_type == 1 {
+            // QQ expects JSON for pictures; multipart is rejected with 850019.
+            (
+                "application/json".to_owned(),
+                format!(
+                    r#"{{"file_type":1,"srv_send_msg":false,"file_name":{},"file_data":""#,
+                    json!(name)
+                ),
+                "\"}".to_owned(),
+            )
+        } else {
+            // QQ's general-file endpoint accepts base64 data as a multipart field.
+            let boundary = "pi-qq-general-file"; // '-' does not occur in standard base64.
+            let mut fields = String::new();
+            for (key, value) in [
+                ("file_type", "4"),
+                ("srv_send_msg", "false"),
+                ("file_name", &name),
+            ] {
+                fields.push_str(&format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{key}\"\r\n\r\n{value}\r\n"));
+            }
+            fields.push_str(&format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"file_data\"\r\n\r\n"
+            ));
+            (
+                format!("multipart/form-data; boundary={boundary}"),
+                fields,
+                format!("\r\n--{boundary}--\r\n"),
+            )
+        };
+        let url = format!("{}/v2/{kind}/{target}/files", self.api_base);
         for attempt in 0..2 {
             let token = self.token().await?;
-            let response=self.http.post(&url).header("Authorization",format!("QQBot {token}"))
-                .header("X-Union-Appid",&self.credentials.app_id)
-                .json(&json!({"msg_type":0,"content":delivery.chunks[delivery.sent],"msg_id":delivery.event.message_id,"msg_seq":delivery.sent+1}))
-                .send().await.map_err(|error| if error.is_connect() {ApiError::Retryable} else {ApiError::Uncertain})?;
+            let (file, size) = super::media::open_staged(attachment)
+                .await
+                .map_err(|_| ApiError::InvalidMedia)?;
+            let length = size
+                .div_ceil(3)
+                .checked_mul(4)
+                .and_then(|n| n.checked_add((prefix.len() + suffix.len()) as u64))
+                .ok_or(ApiError::InvalidMedia)?;
+            let data = stream::try_unfold((file, size), |(mut file, remaining)| async move {
+                if remaining == 0 {
+                    return Ok::<_, std::io::Error>(None);
+                }
+                // Encode multiples of 3 bytes until the final chunk, which contains padding.
+                let mut buf = vec![0; remaining.min(48 * 1024) as usize];
+                file.read_exact(&mut buf).await?;
+                Ok(Some((
+                    STANDARD.encode(&buf),
+                    (file, remaining - buf.len() as u64),
+                )))
+            });
+            let prefix = prefix.clone();
+            let suffix = suffix.clone();
+            let body = stream::once(async { Ok(prefix) })
+                .chain(data)
+                .chain(stream::once(async { Ok(suffix) }));
+            let response = self
+                .http
+                .post(&url)
+                .header("Authorization", format!("QQBot {token}"))
+                .header("X-Union-Appid", &self.credentials.app_id)
+                .header("Content-Type", &content_type)
+                .header("Content-Length", length)
+                .body(reqwest::Body::wrap_stream(body))
+                .send()
+                .await
+                .map_err(|_| ApiError::Retryable)?;
+            let status = response.status().as_u16();
+            if status == 401 && attempt == 0 {
+                self.invalidate().await;
+                continue;
+            }
+            if status == 429 || status >= 500 {
+                return Err(ApiError::Retryable);
+            }
+            let data = bounded_json(response)
+                .await
+                .map_err(|_| ApiError::Retryable)?;
+            let code = data["code"]
+                .as_i64()
+                .or_else(|| data["biz_code"].as_i64())
+                .unwrap_or(0);
+            if !(200..300).contains(&status) || code != 0 {
+                return Err(ApiError::Rejected { status, code });
+            }
+            let info = data["file_info"]
+                .as_str()
+                .or_else(|| data["data"]["file_info"].as_str())
+                .filter(|s| !s.is_empty() && s.len() <= 65536)
+                .ok_or(ApiError::Rejected { status, code: 0 })?;
+            return Ok(info.to_string());
+        }
+        Err(ApiError::Retryable)
+    }
+
+    async fn send_chunk(&self, url: &str, body: &Value) -> Result<(), ApiError> {
+        for attempt in 0..2 {
+            let token = self.token().await?;
+            let response = self
+                .http
+                .post(url)
+                .header("Authorization", format!("QQBot {token}"))
+                .header("X-Union-Appid", &self.credentials.app_id)
+                .json(body)
+                .send()
+                .await
+                .map_err(|error| {
+                    if error.is_connect() {
+                        ApiError::Retryable
+                    } else {
+                        ApiError::Uncertain
+                    }
+                })?;
             let status = response.status().as_u16();
             if status == 401 && attempt == 0 {
                 self.invalidate().await;

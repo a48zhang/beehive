@@ -2,6 +2,17 @@ use super::*;
 use crate::{config::Credentials, protocol::Inbound};
 use pi_channel_core::secrets::private_write;
 
+#[path = "error_service_tests.rs"]
+mod upstream_errors;
+
+#[cfg(feature = "test-peer")]
+#[path = "media_service_tests.rs"]
+mod media_delivery;
+
+#[cfg(feature = "test-peer")]
+#[path = "progress_service_tests.rs"]
+mod progress_delivery;
+
 fn fixture() -> Result<(tempfile::TempDir, State, Delivery)> {
     let dir = tempfile::tempdir()?;
     let config = Config {
@@ -12,6 +23,7 @@ fn fixture() -> Result<(tempfile::TempDir, State, Delivery)> {
         allowed_users: vec!["allowed".into()],
         allowed_groups: vec![],
         poll_interval_ms: 1000,
+        markdown_support: false,
         hermes_home: None,
     };
     private_write(
@@ -46,6 +58,7 @@ fn fixture() -> Result<(tempfile::TempDir, State, Delivery)> {
         notify: Notify::new(),
         status: Mutex::default(),
         health_token: "unused-test-health-token".into(),
+        media_dir: dir.path().join("outbox"),
     };
     Ok((dir, state, delivery))
 }

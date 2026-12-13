@@ -90,6 +90,11 @@ pub fn inbound(app: &str, event_type: &str, data: &Value, config: &Config) -> Op
 }
 
 pub fn chunks(text: &str) -> Vec<String> {
+    chunks_with_budget(text, 5)
+}
+
+pub fn chunks_with_budget(text: &str, messages: usize) -> Vec<String> {
+    let messages = messages.clamp(1, 5);
     let text = if text.trim().is_empty() {
         "（任务已完成，无文本回复。）"
     } else {
@@ -99,8 +104,8 @@ pub fn chunks(text: &str) -> Vec<String> {
     let mut rest = text;
     const LIMIT: usize = 3500;
     const NOTE: &str = "\n[回复已截断，完整结果保存在 pi-runtime 中]";
-    while !rest.is_empty() && result.len() < 5 {
-        let max = if result.len() == 4 && rest.len() > LIMIT {
+    while !rest.is_empty() && result.len() < messages {
+        let max = if result.len() == messages - 1 && rest.len() > LIMIT {
             LIMIT - NOTE.len()
         } else {
             LIMIT
@@ -111,7 +116,7 @@ pub fn chunks(text: &str) -> Vec<String> {
         }
         let mut part = rest[..end].to_string();
         rest = &rest[end..];
-        if result.len() == 4 && !rest.is_empty() {
+        if result.len() == messages - 1 && !rest.is_empty() {
             part.push_str(NOTE);
         }
         result.push(part);
@@ -131,6 +136,7 @@ mod tests {
             allowed_users: vec!["allowed".into()],
             allowed_groups: vec!["group1".into()],
             poll_interval_ms: 1000,
+            markdown_support: false,
             hermes_home: None,
         }
     }

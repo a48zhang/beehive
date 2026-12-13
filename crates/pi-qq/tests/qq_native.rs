@@ -208,12 +208,14 @@ async fn send(
 ) -> (StatusCode, Json<Value>) {
     assert!(body["msg_id"].is_string());
     assert_eq!(body["msg_seq"], 1);
-    assert_eq!(body["msg_type"], 0);
     let auth = headers.get("authorization").unwrap().to_str().unwrap();
     let mut sends = mock.sends.lock().unwrap();
     sends.push(body.clone());
     if auth == "QQBot fake-token-1" {
         return (StatusCode::UNAUTHORIZED, Json(json!({"code":401})));
+    }
+    if body["msg_id"] == "group-ok" && body["msg_type"] == 2 {
+        return (StatusCode::FORBIDDEN, Json(json!({"code":40034090})));
     }
     if body["msg_id"] == "uncertain" {
         return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"code":500})));
@@ -249,7 +251,7 @@ async fn ws_loop(listener: TcpListener, mock: Arc<Mock>) -> Result<()> {
                 ("alice", "accepted", 4),
             ];
             for (user, id, seq) in events {
-                ws.send(Message::Text(json!({"op":0,"t":"C2C_MESSAGE_CREATE","s":seq,"d":{"id":id,"content":"hello","timestamp":(Utc::now()-chrono::Duration::minutes(30)).to_rfc3339(),"author":{"user_openid":user}}}).to_string().into())).await?;
+                ws.send(Message::Text(json!({"op":0,"t":"C2C_MESSAGE_CREATE","s":seq,"d":{"id":id,"content":"**hello**","timestamp":(Utc::now()-chrono::Duration::minutes(30)).to_rfc3339(),"author":{"user_openid":user}}}).to_string().into())).await?;
             }
             ws.send(Message::Text(json!({"op":7,"d":null}).to_string().into()))
                 .await?;
@@ -266,7 +268,7 @@ async fn ws_loop(listener: TcpListener, mock: Arc<Mock>) -> Result<()> {
             ))
             .await?;
             // Replayed DM plus group traffic; only exact group+user allowlists may pass.
-            ws.send(Message::Text(json!({"op":0,"t":"C2C_MESSAGE_CREATE","s":6,"d":{"id":"accepted","content":"hello","timestamp":Utc::now().to_rfc3339(),"author":{"user_openid":"alice"}}}).to_string().into())).await?;
+            ws.send(Message::Text(json!({"op":0,"t":"C2C_MESSAGE_CREATE","s":6,"d":{"id":"accepted","content":"**hello**","timestamp":Utc::now().to_rfc3339(),"author":{"user_openid":"alice"}}}).to_string().into())).await?;
             for (seq, group, user, id) in [
                 (7, "blocked", "alice", "group-denied"),
                 (8, "g1", "stranger", "user-denied"),
@@ -351,6 +353,7 @@ async fn native_qq_end_to_end_reconnect_dedup_outbox_and_restart() -> Result<()>
         allowed_users: vec!["alice".into()],
         allowed_groups: vec!["g1".into()],
         poll_interval_ms: 500,
+        markdown_support: true,
         hermes_home: None,
     };
     private_write(&qq_home.join("config.json"), &serde_json::to_vec(&cfg)?)?;
@@ -396,8 +399,37 @@ async fn native_qq_end_to_end_reconnect_dedup_outbox_and_restart() -> Result<()>
     assert_eq!(mock.identifies.load(Ordering::SeqCst), 1);
     assert!(mock.resumes.load(Ordering::SeqCst) >= 1);
     assert!(mock.tokens.load(Ordering::SeqCst) >= 2);
-    let sends_before = mock.sends.lock().unwrap().len();
-    assert_eq!(sends_before, 4); // one 401 + two successes + one uncertain 5xx
+    let sends_before = {
+        let sends = mock.sends.lock().unwrap();
+        assert_eq!(sends.len(), 5); // 401, success, denied Markdown, text fallback, uncertain 5xx
+        let direct = sends
+            .iter()
+            .filter(|body| body["msg_id"] == "accepted")
+            .collect::<Vec<_>>();
+        assert_eq!(direct.len(), 2);
+        for body in direct {
+            assert_eq!(body["msg_type"], 2);
+            assert_eq!(body["markdown"]["content"], "1:**hello**");
+            assert!(body.get("content").is_none());
+        }
+        let group = sends
+            .iter()
+            .filter(|body| body["msg_id"] == "group-ok")
+            .collect::<Vec<_>>();
+        assert_eq!(group.len(), 2);
+        assert_eq!(group[0]["msg_type"], 2);
+        assert_eq!(group[1]["msg_type"], 0);
+        assert_eq!(group[1]["content"], group[0]["markdown"]["content"]);
+        assert_eq!(group[1]["msg_seq"], group[0]["msg_seq"]);
+        assert_eq!(
+            sends
+                .iter()
+                .filter(|body| body["msg_id"] == "uncertain")
+                .count(),
+            1
+        );
+        sends.len()
+    };
     let task_url = format!("http://127.0.0.1:{runtime_port}/v1/tasks");
     assert_eq!(task_count(&client, &task_url).await?, 3); // no stranger/blocked-group/duplicate calls
     stop(&mut qq).await?;

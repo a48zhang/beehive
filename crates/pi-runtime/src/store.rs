@@ -102,6 +102,7 @@ impl Store {
             message: row.get(3)?,
             status: row.get(4)?,
             result: row.get(5)?,
+            progress: None,
             error: row.get(6)?,
             created_at: row.get(7)?,
             updated_at: row.get(8)?,
@@ -136,13 +137,44 @@ impl Store {
         Ok(())
     }
 
+    pub fn set_progress(&self, id: &str, report: &str) -> Result<()> {
+        ensure!(report.len() <= 8000, "Progress report too large");
+        let mut db = self.0.lock().unwrap();
+        let tx = db.transaction()?;
+        let running: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tasks WHERE id=? AND status='running')",
+            [id],
+            |r| r.get(0),
+        )?;
+        if running {
+            tx.execute(
+                "INSERT OR REPLACE INTO metadata(key,value) VALUES(?,?)",
+                params![format!("progress:{id}"), report],
+            )?;
+            tx.execute(
+                "UPDATE tasks SET updated_at=? WHERE id=?",
+                params![Utc::now().timestamp(), id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn task(&self, id: &str) -> Result<Option<Task>> {
-        Ok(self
-            .0
-            .lock()
-            .unwrap()
+        let db = self.0.lock().unwrap();
+        let mut task = db
             .query_row("SELECT * FROM tasks WHERE id=?", [id], Self::task_row)
-            .optional()?)
+            .optional()?;
+        if let Some(task) = &mut task {
+            task.progress = db
+                .query_row(
+                    "SELECT value FROM metadata WHERE key=?",
+                    [format!("progress:{id}")],
+                    |r| r.get(0),
+                )
+                .optional()?;
+        }
+        Ok(task)
     }
 
     pub fn tasks(&self) -> Result<Vec<Task>> {

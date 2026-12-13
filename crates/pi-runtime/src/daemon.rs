@@ -34,7 +34,9 @@ pub async fn serve(home: PathBuf) -> Result<()> {
         .open(home.join("runtime.lock"))?;
     lock.try_lock_exclusive()
         .context("Another pi-runtime daemon is already running")?;
-    fs::create_dir_all(home.join("sessions"))?;
+    if std::env::var_os("PI_RUNTIME_MEM0_URL").is_none() {
+        fs::create_dir_all(home.join("sessions"))?;
+    }
     let store = Store::open(&home.join("runtime.sqlite3"))?;
     let recovered = store.recover()?;
     if recovered > 0 {
@@ -137,10 +139,20 @@ async fn worker(state: Arc<State>) {
         if let Some(task) = task {
             state.status.lock().unwrap().current_task = Some(task.id.clone());
             tracing::info!(task_id = %task.id, source = %task.source, "Task started");
+            let done = state.stop.child_token();
+            let observer = tokio::spawn(crate::watchdog::monitor(
+                state.clone(),
+                task.clone(),
+                rpc.as_ref().unwrap().observation(),
+                done.clone(),
+                rpc.as_ref().unwrap().pid(),
+            ));
             let result = tokio::select! {
                 _ = state.stop.cancelled() => Err(anyhow::anyhow!("Runtime shutting down; execution may have been partial")),
-                result = tokio::time::timeout(Duration::from_secs(state.config.task_timeout_seconds), rpc.as_mut().unwrap().run(&task, &state.store)) => result.context("Task execution timed out; execution may have been partial").and_then(|r| r),
+                result = rpc.as_mut().unwrap().run(&task, &state.store) => result,
             };
+            done.cancel();
+            let _ = observer.await;
             let failed = result.is_err();
             let saved = match result {
                 Ok(output) => state

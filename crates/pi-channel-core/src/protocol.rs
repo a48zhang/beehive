@@ -18,6 +18,8 @@ pub struct Task {
     pub message: String,
     pub status: String,
     pub result: Option<String>,
+    #[serde(default)]
+    pub progress: Option<String>,
     pub error: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,

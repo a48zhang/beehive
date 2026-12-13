@@ -111,6 +111,49 @@ impl Http {
     }
 }
 
+async fn startup_arguments(observer: bool) -> Result<Vec<String>> {
+    let dir = tempfile::tempdir()?;
+    let config = setup(dir.path(), 8787)?;
+    let mut rpc = if observer {
+        Rpc::start_observer(&config, dir.path()).await?
+    } else {
+        Rpc::start(&config, dir.path()).await?
+    };
+    let reply = rpc.inspect_prompt("startup-arguments").await;
+    rpc.stop().await;
+    Ok(serde_json::from_str(&reply?)?)
+}
+
+#[tokio::test]
+async fn startup_policy_normal_worker_has_no_hardcoded_addendum() -> Result<()> {
+    let args = startup_arguments(false).await?;
+    assert!(!args.iter().any(|arg| arg == "--append-system-prompt"));
+    assert!(!args.iter().any(|arg| arg == "--system-prompt"));
+    assert!(args.iter().any(|arg| arg == "--no-context-files"));
+    assert!(args.iter().any(|arg| arg == "builtin:codemode"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn startup_policy_observer_is_scoped_without_blanket_disclosure_rules() -> Result<()> {
+    let args = startup_arguments(true).await?;
+    assert!(!args.iter().any(|arg| arg == "--append-system-prompt"));
+    assert!(args.iter().any(|arg| arg == "--no-tools"));
+    assert!(args.iter().any(|arg| arg == "--no-session"));
+    assert!(args.iter().any(|arg| arg == "--no-mcp"));
+    let position = args
+        .iter()
+        .position(|arg| arg == "--system-prompt")
+        .unwrap();
+    let prompt = &args[position + 1];
+    assert!(prompt.contains("RUNTIME_PROGRESS_OBSERVER"));
+    assert!(prompt.contains("read-only progress observer"));
+    assert!(!prompt.contains("credentials"));
+    assert!(!prompt.contains("URLs"));
+    assert!(!prompt.contains("private data"));
+    Ok(())
+}
+
 #[tokio::test]
 async fn rpc_handles_early_events_errors_and_session_isolation() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -199,7 +242,25 @@ async fn http_scheduling_heartbeat_and_restart() -> Result<()> {
     assert_eq!(task["status"], "succeeded");
     assert_eq!(task["result"], "1:hello");
     let error = http.send("error", "errors").await?;
-    assert_eq!(http.wait(&error).await?["status"], "failed");
+    let failed = http.wait(&error).await?;
+    assert_eq!(failed["status"], "failed");
+    assert_eq!(failed["error"], "mock provider failure");
+    let model = http.send("/model mock/working", "controls").await?;
+    assert!(
+        http.wait(&model).await?["result"]
+            .as_str()
+            .unwrap()
+            .contains("mock/working")
+    );
+    let compact = http.send("/compact provider-block", "controls").await?;
+    let failed = http.wait(&compact).await?;
+    assert_eq!(failed["status"], "failed");
+    assert_eq!(
+        failed["error"],
+        "Codex error: This request was blocked by our safety systems. Reason: Potentially unintended activity."
+    );
+    let reset = http.send("/new", "controls").await?;
+    assert_eq!(http.wait(&reset).await?["result"], "已新建会话。");
     let job = http.call("POST", "/v1/jobs", Some(json!({"name":"once", "message":"scheduled", "timing":{"kind":"at", "at":(Utc::now()+chrono::Duration::seconds(2)).to_rfc3339()}}))).await?;
     let mut found = false;
     for _ in 0..60 {
@@ -260,9 +321,28 @@ async fn http_scheduling_heartbeat_and_restart() -> Result<()> {
     let recovered = http.wait(&pending).await?;
     assert_eq!(recovered["status"], "succeeded");
     assert_eq!(recovered["result"], "2:after restart");
-    // A stuck agent must time out without making the HTTP listener unresponsive.
-    let timed_out = http.send("slow", "timeout").await?;
-    assert_eq!(http.wait(&timed_out).await?["status"], "failed");
+    // A soft deadline launches a separate observer without killing the main run.
+    let timed_out = http.send("long", "timeout").await?;
+    let mut progress_seen = false;
+    for _ in 0..115 {
+        let observed = http
+            .call("GET", &format!("/v1/tasks/{timed_out}"), None)
+            .await?;
+        if observed["progress"]
+            .as_str()
+            .is_some_and(|s| s.contains("主任务继续运行"))
+        {
+            assert_eq!(observed["status"], "running");
+            assert!(observed["error"].is_null());
+            progress_seen = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(progress_seen, "Observer progress was not persisted");
+    let completed = http.wait(&timed_out).await?;
+    assert_eq!(completed["status"], "succeeded");
+    assert_eq!(completed["result"], "1:long");
     let after_timeout = http.send("healthy again", "after-timeout").await?;
     assert_eq!(
         http.wait(&after_timeout).await?["result"],
@@ -276,5 +356,78 @@ async fn http_scheduling_heartbeat_and_restart() -> Result<()> {
             .success()
     );
     stop(&mut daemon).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn managed_sessions_restore_across_child_restarts() -> Result<()> {
+    use axum::{
+        Json, Router,
+        extract::{Query, State},
+        http::StatusCode,
+        response::IntoResponse,
+        routing::{get, post},
+    };
+    use std::{
+        collections::HashMap,
+        sync::{Arc, Mutex},
+    };
+    type Sessions = Arc<Mutex<HashMap<String, String>>>;
+
+    async fn load(
+        State(db): State<Sessions>,
+        Query(params): Query<HashMap<String, String>>,
+    ) -> impl IntoResponse {
+        db.lock()
+            .unwrap()
+            .get(&params["channel"])
+            .cloned()
+            .ok_or(StatusCode::NOT_FOUND)
+    }
+    async fn save(
+        State(db): State<Sessions>,
+        Query(params): Query<HashMap<String, String>>,
+        Json(body): Json<Value>,
+    ) -> StatusCode {
+        db.lock().unwrap().insert(
+            params["channel"].clone(),
+            body["transcript"].as_str().unwrap().to_owned(),
+        );
+        StatusCode::NO_CONTENT
+    }
+    let sessions = Sessions::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let backend = Router::new()
+        .route("/pi/sessions", get(load).put(save))
+        .route("/search", post(|| async { Json(json!({"results": []})) }))
+        .with_state(sessions.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, backend).await });
+    let dir = tempfile::tempdir()?;
+    let config = setup(dir.path(), 8787)?;
+    let store = Store::open(&dir.path().join("db"))?;
+    for (prompt, expected) in [("first", "1:first"), ("second", "2:second")] {
+        let mem0 = pi_runtime::mem0::Mem0::new(
+            &url,
+            "key",
+            "vlad",
+            dir.path(),
+            dir.path().join("recall.mjs"),
+        )?;
+        let mut rpc = Rpc::start_managed(&config, dir.path(), mem0).await?;
+        store.enqueue("managed", "message", prompt, None, false)?;
+        let task = store.claim()?.unwrap();
+        assert_eq!(rpc.run(&task, &store).await?, expected);
+        store.finish(&task.id, "succeeded", Some(expected), None)?;
+        rpc.stop().await;
+    }
+    assert!(store.session("managed")?.is_none());
+    assert!(
+        std::fs::read_dir(dir.path().join("sessions"))?
+            .next()
+            .is_none()
+    );
+    assert_eq!(sessions.lock().unwrap()["managed"], "2");
+    server.abort();
     Ok(())
 }
