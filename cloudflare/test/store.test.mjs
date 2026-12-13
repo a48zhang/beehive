@@ -16,7 +16,7 @@ function service() {
       }), env);
     },
     async call(operation, args, status = 200) {
-      const response = await this.request('/v1/store', 'POST', JSON.stringify({ operation, args }));
+      const response = await this.request('/store', 'POST', JSON.stringify({ operation, args }));
       const value = await response.json();
       assert.equal(response.status, status, JSON.stringify(value));
       return status === 200 ? value.ok : value.error;
@@ -53,20 +53,15 @@ test('deployment migration matches the portable schema', () => {
 
 test('bearer auth and content-addressed blob round trip', async () => {
   const api = service();
-  assert.equal((await api.request('/v1/store', 'POST', '{}', false)).status, 401);
-  assert.equal((await api.request('/v1/store', 'POST', '[')).status, 400);
+  assert.equal((await api.request('/store', 'POST', '{}', false)).status, 401);
+  assert.equal((await api.request('/store', 'POST', '[')).status, 400);
   const key = '2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824';
-  assert.equal((await api.request('/v1/blobs/' + key, 'GET')).status, 404);
-  assert.equal((await api.request('/v1/blobs/' + key, 'PUT', 'invalid')).status, 400);
-  assert.equal((await api.request('/v1/blobs/' + key, 'PUT', 'hello')).status, 204);
-  const reply = await api.request('/v1/blobs/' + key, 'GET');
+  assert.equal((await api.request('/blobs/' + key, 'GET')).status, 404);
+  assert.equal((await api.request('/blobs/' + key, 'PUT', 'invalid')).status, 400);
+  assert.equal((await api.request('/blobs/' + key, 'PUT', 'hello')).status, 204);
+  const reply = await api.request('/blobs/' + key, 'GET');
   assert.equal(reply.status, 200);
   assert.equal(await reply.text(), 'hello');
-  const session = await api.call('import_session', {
-    session: { id: 'imported' }, checkpoint: { key, media_type: 'text/plain', size: 5 }, now: 1,
-  });
-  assert.equal(session.revision, 1);
-  assert.equal((await api.events('imported'))[0].kind.blob.key, key);
 });
 
 test('idempotency, session exclusion, expiration, and cancellation fence writes', async () => {

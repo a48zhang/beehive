@@ -65,7 +65,7 @@ impl CloudStore {
             ok: T,
         }
 
-        let url = self.endpoint("v1/store");
+        let url = self.endpoint("store");
         let response = self
             .client
             .post(url)
@@ -121,19 +121,6 @@ impl Store for CloudStore {
         self.rpc(
             "schedule_wake",
             json!({ "session_id": session_id, "reason": reason, "due_at": due_at, "now": now }),
-        )
-        .await
-    }
-
-    async fn import_session(
-        &self,
-        session: NewSession,
-        checkpoint: BlobRef,
-        now: Timestamp,
-    ) -> StoreResult<Session> {
-        self.rpc(
-            "import_session",
-            json!({ "session": session, "checkpoint": checkpoint, "now": now }),
         )
         .await
     }
@@ -210,7 +197,7 @@ impl BlobStore for CloudStore {
         };
         let response = self
             .client
-            .put(self.endpoint(&format!("v1/blobs/{}", blob.key)))
+            .put(self.endpoint(&format!("blobs/{}", blob.key)))
             .body(bytes)
             .send()
             .await
@@ -230,7 +217,7 @@ impl BlobStore for CloudStore {
         }
         let response = self
             .client
-            .get(self.endpoint(&format!("v1/blobs/{}", blob.key)))
+            .get(self.endpoint(&format!("blobs/{}", blob.key)))
             .send()
             .await
             .map_err(backend_error)?;

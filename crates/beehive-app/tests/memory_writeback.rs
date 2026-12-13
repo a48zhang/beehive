@@ -10,10 +10,10 @@ use axum::{
     http::{HeaderMap, StatusCode},
     routing::post,
 };
+use beehive_channel::secrets::private_write;
 use beehive_core::{Event, EventKind, Store, TaskState};
 use beehive_sqlite::SqliteStore;
 use beehive_worker::MEMORY_SESSION_ID;
-use pi_channel_core::secrets::private_write;
 use serde_json::{Value, json};
 use tokio::{
     net::TcpListener,
@@ -159,12 +159,9 @@ impl Runtime {
             .env_remove("BEEHIVE_OPENAI_ENDPOINT")
             .env("BEEHIVE_PI_EXECUTABLE", self.home.path().join("pi-peer"))
             .env("BEEHIVE_PI_CWD", self.home.path())
-            .env("PI_RUNTIME_MEM0_URL", &self.endpoint)
-            .env("PI_RUNTIME_MEM0_USER", USER)
-            .env(
-                "PI_RUNTIME_MEM0_KEY_FILE",
-                self.home.path().join("mem0-key"),
-            )
+            .env("BEEHIVE_MEM0_URL", &self.endpoint)
+            .env("BEEHIVE_MEM0_USER", USER)
+            .env("BEEHIVE_MEM0_KEY_FILE", self.home.path().join("mem0-key"))
             .env_remove("BEEHIVE_MEM0_WRITEBACK")
             .kill_on_drop(true);
         command

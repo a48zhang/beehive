@@ -1,12 +1,11 @@
 use crate::session::{self, SessionTools};
+use crate::{
+    Mem0Client,
+    rpc::{LaunchOptions, Rpc},
+};
 use anyhow::{Context, Result as AnyResult, ensure};
 use async_trait::async_trait;
 use beehive_core::{BlobRef, Decision, Engine, EngineError, EngineIo, EventKind, Turn};
-use pi_runtime::{
-    config::Config,
-    mem0::{Mem0, Mem0Recall},
-    rpc::{EphemeralOptions, Rpc},
-};
 use serde_json::{Value, json};
 use std::{
     ffi::OsString,
@@ -19,7 +18,7 @@ use tokio::{
     net::UnixListener,
 };
 
-pub const PI_CHECKPOINT_MEDIA_TYPE: &str = "application/x-ndjson";
+const PI_CHECKPOINT_MEDIA_TYPE: &str = "application/x-ndjson";
 const EXTENSION: &str = include_str!("pi_session_tool.ts");
 
 #[derive(Clone, Debug)]
@@ -48,15 +47,14 @@ impl PiConfig {
 }
 
 pub struct Pi {
-    config: Config,
-    extensions: Vec<PathBuf>,
-    mem0: Option<Arc<Mem0Recall>>,
+    config: PiConfig,
+    mem0: Option<Arc<Mem0Client>>,
 }
 
 impl Pi {
     pub const NAME: &str = "pi";
 
-    pub fn new(config: PiConfig) -> Result<Self, EngineError> {
+    pub fn new(mut config: PiConfig) -> Result<Self, EngineError> {
         let mut tools: Vec<_> = config
             .tools
             .split(',')
@@ -66,36 +64,26 @@ impl Pi {
         if !tools.contains(&session::TOOL_NAME) {
             tools.push(session::TOOL_NAME);
         }
-        let runtime = Config {
-            pi: config.executable,
-            cwd: config.cwd,
-            provider: config.provider,
-            model: config.model,
-            thinking: config.thinking,
-            tools: tools.join(","),
-            port: 1,
-            heartbeat_seconds: 10,
-            task_timeout_seconds: 10,
-        };
-        runtime.validate().map_err(permanent)?;
-        Ok(Self {
-            config: runtime,
-            extensions: config.extensions,
-            mem0: None,
-        })
+        config.tools = tools.join(",");
+        if !config.executable.is_absolute() || !config.executable.is_file() {
+            return Err(permanent("Pi requires an absolute executable path"));
+        }
+        if !config.cwd.is_absolute() || !config.cwd.is_dir() {
+            return Err(permanent("Pi requires an absolute working directory"));
+        }
+        if config.provider.is_some() != config.model.is_some() {
+            return Err(permanent("Set both Pi provider and model"));
+        }
+        if !matches!(
+            config.thinking.as_str(),
+            "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+        ) {
+            return Err(permanent("Invalid Pi thinking level"));
+        }
+        Ok(Self { config, mem0: None })
     }
 
-    /// Add best-effort memory retrieval without delegating session storage.
-    pub fn with_mem0(self, mem0: Mem0) -> Self {
-        self.with_mem0_client(Some(Arc::new(mem0.into_recall())))
-    }
-
-    pub fn with_mem0_from_env(self) -> Result<Self, EngineError> {
-        let client = Mem0Recall::from_env().map_err(permanent)?.map(Arc::new);
-        Ok(self.with_mem0_client(client))
-    }
-
-    pub fn with_mem0_client(mut self, client: Option<Arc<Mem0Recall>>) -> Self {
+    pub fn with_mem0_client(mut self, client: Option<Arc<Mem0Client>>) -> Self {
         self.mem0 = client;
         self
     }
@@ -136,7 +124,7 @@ impl Engine for Pi {
             .map_err(transient)?;
         let socket = directory.join("session.sock");
         let listener = UnixListener::bind(&socket).map_err(transient)?;
-        let mut extensions = self.extensions.clone();
+        let mut extensions = self.config.extensions.clone();
         extensions.push(extension);
 
         let mut last_checkpoint = None;
@@ -163,7 +151,7 @@ impl Engine for Pi {
             last_checkpoint = Some((checkpoint.0, bytes));
         }
 
-        let options = EphemeralOptions {
+        let options = LaunchOptions {
             session_dir: session_dir.clone(),
             extensions,
             environment: vec![(
@@ -176,7 +164,7 @@ impl Engine for Pi {
                 session::turn_metadata(&turn)
             ),
         };
-        let mut rpc = Rpc::start_ephemeral(&self.config, &options)
+        let mut rpc = Rpc::start(&self.config, &options)
             .await
             .map_err(transient)?;
         if last_checkpoint.is_some() {

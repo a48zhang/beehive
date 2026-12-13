@@ -204,6 +204,33 @@ async fn pi_restores_interrupted_work_and_commits_delegation() {
 }
 
 #[tokio::test]
+async fn pi_controls_use_native_rpc_without_prompting() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Durable::default();
+    let engine = Pi::new(peer(temp.path())).unwrap();
+    for (id, command, expected) in [
+        ("list", "/model", "local/test"),
+        ("set", "/model local/test", "已切换模型：local/test"),
+        ("compact", "/compact keep this", "400 → 约 100"),
+    ] {
+        let trigger = store.input(id, command);
+        let decision = engine
+            .run(store.turn(id, trigger, 1), &store)
+            .await
+            .unwrap();
+        assert!(
+            matches!(&decision.disposition, Disposition::Done {reply: Some(message)} if message.text.contains(expected))
+        );
+        store.commit(id, decision);
+    }
+    assert!(
+        !store.events.lock().unwrap().iter().any(
+            |event| matches!(&event.kind, EventKind::Custom {name, ..} if name == "pi_started")
+        )
+    );
+}
+
+#[tokio::test]
 async fn pi_new_resets_the_saved_native_session() {
     let temp = tempfile::tempdir().unwrap();
     let config = peer(temp.path());

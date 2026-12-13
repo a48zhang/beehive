@@ -12,7 +12,7 @@ export default {
         return Response.json({ error: 'unauthorized' }, { status: 401 });
       }
       const path = new URL(request.url).pathname;
-      if (path === '/v1/store' && request.method === 'POST') {
+      if (path === '/store' && request.method === 'POST') {
         let body;
         try {
           body = JSON.parse(decoder.decode(await readBody(request, maxRpcBytes)));
@@ -22,7 +22,7 @@ export default {
         }
         return Response.json({ ok: await store(env.DB, body) });
       }
-      const blob = /^\/v1\/blobs\/([0-9a-f]{64})$/.exec(path);
+      const blob = /^\/blobs\/([0-9a-f]{64})$/.exec(path);
       if (blob && request.method === 'PUT') {
         const bytes = await readBody(request, maxBlobBytes);
         const digest = await crypto.subtle.digest('SHA-256', bytes);

@@ -14,7 +14,7 @@ use std::{
 
 use async_trait::async_trait;
 use beehive_core::{
-    BlobRef, Claim, Completion, Event, EventKind, NewSession, SCHEMA, Session, Store, StoreError,
+    Claim, Completion, Event, EventKind, NewSession, SCHEMA, Session, Store, StoreError,
     StoreResult, Submission, Task, TaskState, Timestamp, Wakeup, WakeupState,
 };
 use outcome::{append_lease_event, cancel_wakeups, complete, get_task, validate_engine_event};
@@ -87,30 +87,6 @@ impl Store for SqliteStore {
     async fn create_session(&self, session: NewSession, now: Timestamp) -> StoreResult<Session> {
         self.write(move |transaction| create_session(transaction, session, now))
             .await
-    }
-
-    async fn import_session(
-        &self,
-        session: NewSession,
-        checkpoint: BlobRef,
-        now: Timestamp,
-    ) -> StoreResult<Session> {
-        self.write(move |transaction| {
-            let mut session = create_session(transaction, session, now)?;
-            let event = append_event(
-                transaction,
-                &session.id,
-                now,
-                EventKind::Checkpoint {
-                    engine: "pi".into(),
-                    blob: checkpoint,
-                },
-                EventContext::default(),
-            )?;
-            session.revision = event.sequence;
-            Ok(session)
-        })
-        .await
     }
 
     async fn get_session(&self, id: &str) -> StoreResult<Option<Session>> {
@@ -242,7 +218,7 @@ impl Store for SqliteStore {
     async fn claim(&self, now: Timestamp, lease_for_ms: i64) -> StoreResult<Option<Claim>> {
         let expires_at = lease_expiry(now, lease_for_ms)?;
         self.write(move |transaction| {
-            let lease_token = new_id(transaction)?;
+            let lease_token = beehive_core::id();
             let wakeup = transaction
                 .query_row(
                     "UPDATE wakeups
@@ -341,12 +317,6 @@ fn lease_expiry(now: Timestamp, lease_for_ms: i64) -> StoreResult<Timestamp> {
         .ok_or_else(|| StoreError::Invalid("lease expiration exceeds timestamp range".into()))
 }
 
-fn new_id(connection: &Connection) -> StoreResult<String> {
-    connection
-        .query_row("SELECT lower(hex(randomblob(16)))", [], |row| row.get(0))
-        .map_err(backend)
-}
-
 fn get_session(connection: &Connection, id: &str) -> StoreResult<Option<Session>> {
     connection
         .query_row("SELECT * FROM sessions WHERE id = ?", [id], session_row)
@@ -442,7 +412,7 @@ fn append_event(
         .map_err(backend)?
         .ok_or_else(|| StoreError::Invalid(format!("unknown session '{session_id}'")))?;
     let event = Event {
-        id: new_id(connection)?,
+        id: beehive_core::id(),
         session_id: session_id.to_owned(),
         sequence,
         timestamp: now,
@@ -476,7 +446,7 @@ fn enqueue(
     task_id: Option<&str>,
 ) -> StoreResult<Wakeup> {
     let wakeup = Wakeup {
-        id: new_id(connection)?,
+        id: beehive_core::id(),
         session_id: event.session_id.clone(),
         trigger_sequence: event.sequence,
         task_id: task_id.map(str::to_owned),

@@ -47,6 +47,13 @@ for line in sys.stdin:
         session = Path(request["sessionPath"])
         assert session.is_file()
         assert json.loads(session.read_text().splitlines()[0])["cwd"] == os.getcwd()
+    elif command == "get_available_models":
+        data = {"models": [{"provider": "local", "id": "test"}]}
+    elif command == "set_model":
+        assert request["provider"] == "local" and request["modelId"] == "test"
+    elif command == "compact":
+        assert request["customInstructions"] == "keep this"
+        data = {"tokensBefore": 400, "estimatedTokensAfter": 100}
     elif command == "prompt":
         prompt = request["message"]
         send({"type": "response", "command": command, "id": request["id"], "success": True, "data": {"disposition": "started"}})

@@ -19,8 +19,7 @@ beehive-sqlite = { path = "../beehive-sqlite" }
 beehive-worker = { path = "../beehive-worker" }
 chrono.workspace = true
 clap.workspace = true
-pi-channel-core.workspace = true
-pi-runtime = { path = "../pi-runtime" }
+beehive-channel.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 subtle.workspace = true

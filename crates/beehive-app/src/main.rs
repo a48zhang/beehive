@@ -1,22 +1,20 @@
 mod rpc;
 
 use std::{
-    fs,
-    io::{self, Read},
+    fs, io,
     path::{Path, PathBuf},
     sync::Arc,
 };
 
 use anyhow::{Context, Result, bail, ensure};
 use async_trait::async_trait;
+use beehive_channel::{id, paths, secrets};
 use beehive_cloud::CloudStore;
 use beehive_core::{BlobStore, EngineError, Message, NewSession, Store, Task};
-use beehive_engine::{OpenAi, OpenAiConfig, PI_CHECKPOINT_MEDIA_TYPE, Pi, PiConfig};
+use beehive_engine::{Mem0Client, OpenAi, OpenAiConfig, Pi, PiConfig};
 use beehive_sqlite::{FileBlobStore, SqliteStore};
 use beehive_worker::{EngineRegistry, MEMORY_SESSION_ID, MemoryWriter, Worker, WorkerConfig};
 use clap::{Parser, Subcommand, ValueEnum};
-use pi_channel_core::{id, paths, secrets};
-use pi_runtime::mem0::Mem0Recall;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -25,7 +23,7 @@ use tokio_util::sync::CancellationToken;
 #[derive(Parser)]
 #[command(version, about = "Beehive session runtime")]
 struct Cli {
-    #[arg(long, env = "BEEHIVE_HOME", default_value_os_t = paths::data_home("beehive"), global = true)]
+    #[arg(long, env = "BEEHIVE_HOME", default_value_os_t = paths::runtime_home(), global = true)]
     home: PathBuf,
     #[arg(long, env = "BEEHIVE_CLOUD_URL", global = true)]
     cloud_url: Option<String>,
@@ -42,14 +40,19 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Initialize a runtime data directory and QQ-compatible token.
+    /// Initialize a runtime data directory and channel RPC token.
     Init {
         #[arg(long, default_value_t = 8790, value_parser = clap::value_parser!(u16).range(1..))]
         port: u16,
         #[arg(long, value_enum, default_value_t = EngineName::Pi)]
         engine: EngineName,
     },
-    /// Run local execution workers and the loopback QQ RPC endpoint.
+    /// Install the user systemd unit for this service.
+    InstallService {
+        #[arg(long)]
+        start: bool,
+    },
+    /// Run local execution workers and the loopback channel RPC endpoint.
     Serve,
     /// Run execution workers without an HTTP server.
     Worker,
@@ -100,12 +103,6 @@ enum Command {
     },
     /// Look up a submitted task.
     Task { id: String },
-    /// Create a session from a Pi JSONL checkpoint.
-    ImportPi {
-        path: PathBuf,
-        #[arg(long, value_parser = session_id)]
-        id: Option<String>,
-    },
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, ValueEnum)]
@@ -157,7 +154,7 @@ impl Storage {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    pi_channel_core::init_logging();
+    beehive_channel::init_logging();
     let cli = Cli::parse();
     if let Command::Init { port, engine } = cli.command {
         return init(&cli, Config { port, engine });
@@ -166,10 +163,26 @@ async fn main() -> Result<()> {
         &fs::read(cli.home.join("config.json")).context("Initialize first: beehive init")?,
     )?;
     ensure!(config.port != 0, "Configuration port must be nonzero");
+    if let Command::InstallService { start } = cli.command {
+        let unit = beehive_channel::systemd::ServiceSpec {
+            name: "beehive",
+            description: "Beehive session runtime",
+            after: &["network-online.target"],
+            wants: &["network-online.target"],
+            stop_timeout_seconds: 20,
+            prevent_restart_exit_status: None,
+            environment: vec!["RUST_LOG=info".into()],
+        };
+        println!(
+            "{}",
+            unit.install(&cli.home.canonicalize()?, start)?.display()
+        );
+        return Ok(());
+    }
     let storage = Storage::open(&cli)?;
     let store = storage.store.as_ref();
     match cli.command {
-        Command::Init { .. } => unreachable!(),
+        Command::Init { .. } | Command::InstallService { .. } => unreachable!(),
         Command::Serve => {
             let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, config.port)).await?;
             let token = secrets::token(&cli.home)?;
@@ -178,7 +191,7 @@ async fn main() -> Result<()> {
             let stop = CancellationToken::new();
             let server =
                 axum::serve(listener, app).with_graceful_shutdown(stop.clone().cancelled_owned());
-            tracing::info!(port = config.port, "Listening for QQ message RPC");
+            tracing::info!(port = config.port, "Listening for channel RPC");
             tokio::try_join!(run_until_shutdown(worker, stop), async {
                 server.await.map_err(anyhow::Error::from)
             })?;
@@ -213,7 +226,7 @@ async fn main() -> Result<()> {
                 (None, None) => json!({"engine": config.engine.name()}),
             };
             let session = NewSession {
-                id: id.unwrap_or_else(pi_channel_core::id),
+                id: id.unwrap_or_else(beehive_channel::id),
                 parent_id: parent,
                 fork_at,
                 config,
@@ -237,8 +250,8 @@ async fn main() -> Result<()> {
             )?;
         }
         Command::Send { id, message, key } => {
-            let input = pi_channel_core::protocol::Submit {
-                channel: id,
+            let input = beehive_channel::protocol::Submit {
+                session_id: id,
                 message,
                 idempotency_key: key,
             };
@@ -246,9 +259,6 @@ async fn main() -> Result<()> {
         }
         Command::Task { id } => {
             print_json(&store.get_task(&id).await?.context("Task not found")?)?;
-        }
-        Command::ImportPi { path, id } => {
-            import_pi(&storage, &path, id).await?;
         }
     }
     Ok(())
@@ -263,16 +273,8 @@ fn parse_time(value: &str) -> Result<i64, chrono::ParseError> {
 }
 
 fn session_id(value: &str) -> Result<String, &'static str> {
-    if !value.is_empty()
-        && value.len() <= 64
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"_-.:".contains(&byte))
-    {
-        Ok(value.to_owned())
-    } else {
-        Err("Session ID must be 1–64 ASCII letters, digits, or punctuation from _-.:")
-    }
+    beehive_channel::protocol::validate_session_id(value).map_err(|error| error.0)?;
+    Ok(value.to_owned())
 }
 
 fn history_session_id(value: &str) -> Result<String, &'static str> {
@@ -312,7 +314,7 @@ fn init(cli: &Cli, config: Config) -> Result<()> {
 }
 
 struct Mem0Writer {
-    client: Arc<Mem0Recall>,
+    client: Arc<Mem0Client>,
     scope: String,
 }
 
@@ -346,8 +348,15 @@ async fn make_worker(storage: &Storage, config: &Config) -> Result<Worker> {
         Ok(value) if value == "off" => false,
         _ => bail!("BEEHIVE_MEM0_WRITEBACK must be on or off"),
     };
-    let mem0 = if use_pi || writeback {
-        Mem0Recall::from_env()?.map(Arc::new)
+    let mem0 = if (use_pi || writeback)
+        && let Some(url) = std::env::var_os("BEEHIVE_MEM0_URL")
+    {
+        let url = url.to_str().context("Invalid BEEHIVE_MEM0_URL")?;
+        let key_file =
+            std::env::var_os("BEEHIVE_MEM0_KEY_FILE").context("Set BEEHIVE_MEM0_KEY_FILE")?;
+        let key = secrets::read_token(Path::new(&key_file))?;
+        let user = std::env::var("BEEHIVE_MEM0_USER").context("Set BEEHIVE_MEM0_USER")?;
+        Some(Arc::new(Mem0Client::new(url, &key, &user)?))
     } else {
         None
     };
@@ -431,39 +440,4 @@ async fn shutdown_signal() -> io::Result<()> {
         result = tokio::signal::ctrl_c() => result,
         _ = terminate.recv() => Ok(()),
     }
-}
-
-async fn import_pi(storage: &Storage, path: &Path, id: Option<String>) -> Result<()> {
-    const MAX_CHECKPOINT_BYTES: u64 = 16 * 1024 * 1024;
-    let mut bytes = Vec::new();
-    fs::File::open(path)?
-        .take(MAX_CHECKPOINT_BYTES + 1)
-        .read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() <= MAX_CHECKPOINT_BYTES as usize,
-        "Pi checkpoint exceeds 16 MiB"
-    );
-    let document = std::str::from_utf8(&bytes)?;
-    let mut lines = document.lines();
-    let header: Value = serde_json::from_str(lines.next().context("Empty Pi JSONL checkpoint")?)?;
-    ensure!(
-        header["type"] == "session",
-        "Pi JSONL checkpoint has no session header"
-    );
-    for line in lines.filter(|line| !line.trim().is_empty()) {
-        let entry: Value = serde_json::from_str(line)?;
-        ensure!(
-            entry.is_object(),
-            "Pi JSONL checkpoint entries must be objects"
-        );
-    }
-    let blob = storage.blobs.put(PI_CHECKPOINT_MEDIA_TYPE, bytes).await?;
-    let session = NewSession {
-        id: id.unwrap_or_else(pi_channel_core::id),
-        parent_id: None,
-        fork_at: None,
-        config: json!({"engine": "pi"}),
-        metadata: Value::Null,
-    };
-    print_json(&storage.store.import_session(session, blob, now()).await?)
 }

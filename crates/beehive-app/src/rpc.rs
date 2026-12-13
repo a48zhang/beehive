@@ -1,4 +1,4 @@
-//! The channel-facing JSON-RPC v1 contract consumed by pi-qq.
+//! The channel-facing JSON-RPC contract consumed by beehive-qq.
 
 use std::sync::Arc;
 
@@ -11,11 +11,11 @@ use axum::{
     response::{IntoResponse, Response},
     routing::post,
 };
-use beehive_core::{Store, StoreError, Submission, TaskState};
-use pi_channel_core::{
+use beehive_channel::{
     id,
-    protocol::{self, RuntimeStatus, Submit, TaskId},
+    protocol::{self, RuntimeInfo, Submit, TaskId},
 };
+use beehive_core::{Store, StoreError, Submission};
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 
@@ -128,7 +128,7 @@ pub async fn submit(store: &dyn Store, input: Submit, engine: &str) -> Result<St
         .submit(
             Submission {
                 task_id: id(),
-                session_id: input.channel,
+                session_id: input.session_id,
                 source: "message".into(),
                 idempotency_key: input.idempotency_key,
                 message: input.message.into(),
@@ -157,25 +157,7 @@ async fn dispatch(state: &RpcState, method: &str, params: Value) -> Result<Value
                 .await
                 .map_err(storage_fault)?
                 .ok_or_else(|| (-32004, "Task not found".into()))?;
-            let status = match task.state {
-                TaskState::Queued => "queued",
-                TaskState::Running | TaskState::Waiting => "running",
-                TaskState::Completed => "succeeded",
-                TaskState::Failed => "failed",
-                TaskState::Cancelled => "cancelled",
-            };
-            Ok(json!(protocol::Task {
-                id: task.id,
-                channel: format!("message:{}", task.session_id),
-                source: task.source,
-                message: task.message.text,
-                status: status.into(),
-                result: task.result.map(|message| message.text),
-                progress: task.progress,
-                error: task.error,
-                created_at: task.created_at.div_euclid(1000),
-                updated_at: task.updated_at.div_euclid(1000),
-            }))
+            Ok(json!(task))
         }
         protocol::CANCEL => {
             let id = parse_task_id(params)?;
@@ -193,10 +175,9 @@ async fn dispatch(state: &RpcState, method: &str, params: Value) -> Result<Value
             if params != json!({}) {
                 return Err(invalid("runtime.status takes no params"));
             }
-            Ok(json!({
-                "protocol_version": protocol::PROTOCOL_VERSION,
-                "status": RuntimeStatus { pi_ready: true, ..RuntimeStatus::default() },
-                "methods": protocol::METHODS,
+            Ok(json!(RuntimeInfo {
+                engine: state.engine.to_owned(),
+                methods: protocol::METHODS.map(str::to_owned).to_vec(),
             }))
         }
         _ => Err((-32601, "Method not found".into())),

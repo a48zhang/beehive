@@ -1,114 +1,81 @@
 # Beehive
 
-Beehive 是用 Rust 构建的会话运行时与 QQ 通道套件。V2 的 `beehive` 在持久化会话中执行 Pi 或 OpenAI 兼容引擎，使用 SQLite 或 Cloudflare D1/R2 存储。`pi-qq` 通过原有消息 RPC 与 V2 或 V1 运行时通信。
-
-```bash
-cargo build --workspace --release --locked
-./target/release/beehive init --port 8790
-./target/release/beehive serve
-```
-
-V2 的配置、会话命令、QQ 接入和 V1 切换见 [V2 运行时指南](docs/v2.md)。
-
-仓库地址：[a48zhang/beehive](https://github.com/a48zhang/beehive)
-
-## 目录结构
+Beehive 是用 Rust 实现的会话运行时。CLI 和 QQ 消息进入同一套存储和调度流程。执行进程按需加载会话，支持 Pi 和 OpenAI 兼容的 Chat Completions 接口。
 
 ```text
-Cargo.toml                       Workspace 配置与统一依赖版本
-crates/
-  beehive-app/                   V2 CLI 与 QQ 兼容的 HTTP 消息服务
-  beehive-core/                  会话、事件、租约、引擎和存储接口
-  beehive-worker/                会话执行和租约调度
-  beehive-engine/                Pi 和 OpenAI 兼容引擎
-  beehive-sqlite/                SQLite 会话存储与本地文件 blob
-  beehive-cloud/                 Cloudflare 存储客户端
-  pi-runtime/                    Pi 运行时守护进程与 CLI（pi-runtime）
-    src/                         Pi 子进程生命周期、SQLite 队列、心跳、定时调度、HTTP/RPC
-    tests/                       基于模拟 RPC peer 的集成测试
-  pi-qq/                         QQ Bot v2 通道守护进程与 CLI（pi-qq）
-    src/                         QQ 鉴权、WSS 网关、白名单过滤、收件箱与分片回发
-    tests/                       端到端模拟网关集成测试
-  pi-channel-core/               共享协议与基础工具库
-    src/protocol.rs              Submit / Task / TaskId / RuntimeStatus 等协议结构
-    src/message_client.rs        带 Bearer 鉴权的 JSON-RPC 客户端
-    src/paths.rs                 默认数据目录与本地端点发现
-    src/secrets.rs               Token 读取与 0600 权限文件创建
-    src/systemd.rs               用户级 systemd unit 模板渲染与安装
-scripts/
-  check.sh                       执行 rustfmt、Clippy 与全量测试
-  test.sh                        编译测试二进制并运行跨进程集成测试
-cloudflare/                      Cloudflare Worker 与 D1/R2 配置
-docs/
-  v2.md                          Beehive V2 运行时指南
-  runtime.md                     pi-runtime 配置、CLI、HTTP/RPC 接口与调度说明
-  qq-native.md                   pi-qq 配置、Hermes 迁移、状态流转与运维说明
+CLI ─────────────────────────┐
+QQ ↔ beehive-qq ↔ /rpc ──────┤
+                            ▼
+                 sessions · events · wakeups
+                   SQLite 或 Cloudflare D1
+                            ↕
+                  beehive serve / worker
+                     ├── Pi / OpenAI
+                     ├── 检查点与文件 → 本地目录 / R2
+                     └── 后台记忆会话 → Mem0（可选）
 ```
 
-包间依赖保持单向：`pi-runtime` 与 `pi-qq` 仅依赖 `pi-channel-core`，通过本地 HTTP JSON-RPC 2.0 通信，各自维护独立的配置文件与 SQLite 数据库。
+## 快速开始
 
-## 构建与测试
-
-环境要求：Linux、Rust 1.88+；使用 Pi 引擎或运行 `pi-runtime` 需已安装并完成认证的 Pi（1.5.2+）与 Node.js（22.19+）。
+在 Linux 上使用 Rust 1.88+。默认引擎需要可执行且已登录的 Pi，已验证 Pi 1.5.2。也可以[配置 OpenAI 兼容引擎](docs/runtime.md#初始化和执行引擎)。
 
 ```bash
-# 编译 Release 二进制（产出 beehive、pi-qq 和 pi-runtime）
-cargo build --workspace --release --locked
-
-# 单独编译或查看状态
-cargo build -p pi-runtime --release --locked
-cargo build -p pi-qq --release --locked
-cargo run -p pi-runtime -- status
-cargo run -p pi-qq -- status
-
-# 代码检查与全量测试
-./scripts/check.sh
-./scripts/test.sh
+cargo build --release --locked
+export PATH="$PWD/target/release:$PATH"
+beehive init
+beehive serve
 ```
 
-> 注：集成测试通过 `--all-features` 启用 `test-peer` 模拟网关与假 Pi 进程；日常生产编译请直接使用上面的 `cargo build --workspace --release --locked`。
-
-运行 `scripts/test.sh` 时可设置 `PI_RUNTIME_REAL_PI_BIN` 为已安装的 Pi 可执行文件路径，以额外运行使用本地模拟模型的 Pi 扩展协议测试。
-
-## V1 与 QQ 部署和升级
-
-V1 的 `pi-runtime` 与 `pi-qq` 支持用户级 systemd 单元，仅监听本机回环地址：
-
-| 服务 | systemd 单元 | 默认数据目录 | 本机监听端点 |
-| :--- | :--- | :--- | :--- |
-| Pi 运行时 | `pi-runtime.service` | `~/.local/share/pi-runtime/` | `127.0.0.1:8787`（REST 与 `POST /rpc`） |
-| QQ 通道 | `pi-qq.service` | `~/.local/share/pi-qq/` | `127.0.0.1:8788`（健康与状态查询） |
-
-systemd 模板不设置 `NoNewPrivileges`，Agent 子进程保留当前 Unix 用户正常的 sudo 能力。是否需要密码由系统现有 sudo 策略决定；Beehive 不自动修改 sudoers 或授予免密权限。
-
-首次初始化与部署请参考：
-- [Pi 运行时指南](docs/runtime.md)
-- [QQ 通道接入与运维指南](docs/qq-native.md)
-
-日常查看状态与日志：
+在另一个终端进入仓库目录，提交第一条消息。
 
 ```bash
-pi-runtime status
-pi-qq status
-systemctl --user status pi-runtime pi-qq
-journalctl --user -u pi-runtime -u pi-qq -f
+export PATH="$PWD/target/release:$PATH"
+task_id=$(beehive send main '你好')
+beehive task "$task_id"
+beehive history main
 ```
 
-平滑更新二进制（使用临时文件 + `mv` 原子替换，避免覆盖运行中的可执行文件）：
+默认的 `beehive serve` 在 `127.0.0.1:8790/rpc` 提供本机通道接口并同时执行任务。额外的执行节点可用 `beehive worker` 连接共享存储。命令行直接访问存储，提交后需要有运行中的执行进程才能得到回复。
+
+## 二进制和容器
+
+[GitHub Actions](.github/workflows/build.yml) 在 Linux amd64 和 arm64 上分别构建 `beehive` 和 `beehive-qq`。每个平台提供一个 `.tar.gz` 和对应的 `.sha256`，可用 `sha256sum -c beehive-linux-amd64.tar.gz.sha256` 校验。直接运行二进制需要兼容 Ubuntu 24.04 的 glibc 环境，并自行配置执行引擎。
+
+| 触发方式 | 构建和发布 |
+| --- | --- |
+| PR 或手动运行 | 执行检查，上传二进制到 Actions Artifacts，构建镜像并测试 Pi 和本机 RPC |
+| 推送到 `main` | 检查通过后发布 GHCR 多架构镜像，标签为 `latest` 和 `sha-<完整提交哈希>` |
+| 推送版本标签（如 `v0.3.0`） | 发布同名镜像和提交哈希标签，将两套二进制包及校验文件附到 GitHub Release，保留现有 `latest` |
+
+镜像内置 Pi 1.5.2，以非 root 用户运行。首次启动时初始化数据卷并在 Pi 中使用 `/login` 登录，退出 Pi 后启动服务。
 
 ```bash
-install -m 755 target/release/pi-runtime ~/.local/bin/pi-runtime.new
-mv ~/.local/bin/pi-runtime.new ~/.local/bin/pi-runtime
-install -m 755 target/release/pi-qq ~/.local/bin/pi-qq.new
-mv ~/.local/bin/pi-qq.new ~/.local/bin/pi-qq
-systemctl --user restart pi-runtime pi-qq
+image=ghcr.io/a48zhang/beehive:latest
+docker run --rm -v beehive-data:/home/node/.local/share "$image" beehive init
+docker run --rm -it -v beehive-pi:/home/node/.pi "$image" pi
+docker run -d --name beehive -v beehive-data:/home/node/.local/share \
+  -v beehive-pi:/home/node/.pi -v beehive-work:/workspace "$image"
+docker exec beehive beehive send main '你好'
+docker exec beehive beehive history main
 ```
 
-## 消息 RPC 概览
+RPC 只监听容器本机。另起 QQ 容器时使用 `--network container:beehive` 并挂载同一个数据卷，按 [QQ 指南](docs/qq-native.md) 初始化和配置。需要本地构建镜像时，在仓库根目录执行 `cargo build --release --locked`，再运行 `docker build -f Dockerfile -t beehive:local target/release`。
 
-`pi-runtime` 在 `POST http://127.0.0.1:8787/rpc` 提供 JSON-RPC 2.0 接口（Bearer Token 鉴权，协议版本 `1`）：
+## 运行机制
 
-- `message.submit`：幂等入队任务并立即返回 `task_id`
-- `message.get`：查询任务执行状态与输出
-- `message.cancel`：取消尚处于 `queued` 状态的任务
-- `runtime.status`：查询运行时就绪状态与支持的方法列表
+- 会话可从已有历史的指定版本分叉。不同会话能并行执行，同一会话同时只持有一个有效执行租约。
+- Agent 通过 `beehive_session` 工具创建子会话、传递消息并等待结果。等待期间释放执行槽。
+- 执行器退出后，租约到期可重新领取。上下文包含已记录的工具事件。外部操作可能已经生效，恢复时应先核实结果。
+- Pi 检查点和长期记忆分别保存。启用 Mem0 后，根会话的成功问答通过后台会话异步写回。
+
+## 使用指南
+
+- [运行时、引擎、记忆、会话命令和 systemd](docs/runtime.md)
+- [QQ 机器人、白名单、附件和投递恢复](docs/qq-native.md)
+- [Cloudflare D1 与 R2 存储](docs/cloud.md)
+
+## 开发与测试
+
+`crates/beehive-core` 定义会话、事件和存储契约。`beehive-worker` 负责租约和调度，`beehive-engine` 负责执行。存储实现位于 `beehive-sqlite` 和 `beehive-cloud`，Cloudflare Worker 位于 `cloudflare/`。`beehive-app` 提供 CLI 和 RPC，`beehive-channel` 与 `beehive-qq` 负责通道协议和 QQ 接入。
+
+测试需要 Python 3、Node.js 24、Rustfmt 和 Clippy。运行 `./scripts/check.sh` 执行格式检查、静态检查和测试。测试使用本地模型、QQ 和云存储模拟服务。

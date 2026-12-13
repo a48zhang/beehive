@@ -29,7 +29,6 @@ export async function store(db, body) {
   switch (body.operation) {
     case 'submit': return submit(db, args);
     case 'create_session': return createSession(db, args);
-    case 'import_session': return createSession(db, args, true);
     case 'get_session': return sessionRow(await prepare(db, sql`
       SELECT * FROM sessions WHERE id = ${string(args.id)}
     `).first());
@@ -93,13 +92,9 @@ async function submit(db, { submission, now }) {
   throw new ApiError('conflict', row.key_match ? 'idempotency key already used for different input' : 'task ID already exists');
 }
 
-async function createSession(db, { session, checkpoint, now }, importing = false) {
+async function createSession(db, { session, now }) {
   const timestamp = integer(now);
   const statements = createStatements(session, timestamp, always);
-  if (importing) {
-    validateBlob(checkpoint);
-    statements.push(...insertEvent(session.id, timestamp, { type: 'checkpoint', engine: 'pi', blob: checkpoint }).statements);
-  }
   statements.push(sql`SELECT * FROM sessions WHERE id = ${session.id}`);
   return sessionRow((await batch(db, statements)).at(-1).results[0]);
 }

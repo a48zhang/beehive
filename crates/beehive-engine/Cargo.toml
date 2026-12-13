@@ -6,7 +6,7 @@ rust-version.workspace = true
 
 [dependencies]
 beehive-core = { path = "../beehive-core" }
-pi-runtime = { path = "../pi-runtime" }
+libc.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 chrono.workspace = true

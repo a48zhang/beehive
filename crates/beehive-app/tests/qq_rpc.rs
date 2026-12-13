@@ -2,12 +2,13 @@ use std::{path::Path, process::Stdio, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use axum::{Json, Router, extract::State, routing::post};
-use pi_channel_core::{
+use beehive_channel::{
     message_client::{ClientError, MessageClient},
     paths::runtime_rpc_url,
     protocol::{CANCEL, METHODS},
     secrets::private_write,
 };
+use beehive_core::TaskState;
 use serde_json::{Value, json};
 use tokio::{net::TcpListener, process::Command, sync::Notify, time};
 
@@ -57,7 +58,7 @@ async fn qq_message_client_can_submit_and_poll_a_session_turn() -> Result<()> {
                 "Beehive server exited during startup"
             );
             if let Ok(status) = client.status().await {
-                assert!(status.status.pi_ready);
+                assert_eq!(status.engine, "openai");
                 assert_eq!(status.methods, METHODS);
                 break;
             }
@@ -90,7 +91,7 @@ async fn qq_message_client_can_submit_and_poll_a_session_turn() -> Result<()> {
     time::timeout(Duration::from_secs(8), gate.entered.notified())
         .await
         .context("Model did not receive the turn")?;
-    assert_eq!(client.get(&task_id).await?.status, "running");
+    assert_eq!(client.get(&task_id).await?.state, TaskState::Running);
     assert!(matches!(
         client.call(CANCEL, json!({"task_id": task_id})).await,
         Err(ClientError::Rpc(-32009))
@@ -102,13 +103,13 @@ async fn qq_message_client_can_submit_and_poll_a_session_turn() -> Result<()> {
         client.call(CANCEL, json!({"task_id": queued})).await?,
         json!({"cancelled": true})
     );
-    assert_eq!(client.get(&queued).await?.status, "cancelled");
+    assert_eq!(client.get(&queued).await?.state, TaskState::Cancelled);
 
     gate.release.notify_one();
     let task = time::timeout(Duration::from_secs(8), async {
         loop {
             let task = client.get(&task_id).await?;
-            if !matches!(task.status.as_str(), "queued" | "running") {
+            if task.state.is_terminal() {
                 return Ok::<_, ClientError>(task);
             }
             time::sleep(Duration::from_millis(25)).await;
@@ -116,9 +117,12 @@ async fn qq_message_client_can_submit_and_poll_a_session_turn() -> Result<()> {
     })
     .await
     .context("QQ task did not finish")??;
-    assert_eq!(task.status, "succeeded", "{:?}", task.error);
-    assert_eq!(task.result.as_deref(), Some("Reply for QQ"));
-    assert_eq!(task.channel, "message:qq:alice");
+    assert_eq!(task.state, TaskState::Completed, "{:?}", task.error);
+    assert_eq!(
+        task.result.as_ref().map(|message| message.text.as_str()),
+        Some("Reply for QQ")
+    );
+    assert_eq!(task.session_id, "qq:alice");
 
     let output = beehive(home.path())
         .args(["history", "qq:alice"])
@@ -141,6 +145,7 @@ fn beehive(home: &Path) -> Command {
     command
         .arg("--home")
         .arg(home)
+        .env_remove("BEEHIVE_MEM0_URL")
         .env_remove("BEEHIVE_CLOUD_URL")
         .env_remove("BEEHIVE_CLOUD_TOKEN_FILE");
     command

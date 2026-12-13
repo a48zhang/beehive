@@ -83,7 +83,7 @@ pub(super) fn complete(
         let task = get_task(connection, id)?
             .ok_or_else(|| StoreError::Invalid(format!("unknown task '{id}'")))?;
         if task.session_id != *session_id
-            || is_terminal(task.state)
+            || task.state.is_terminal()
             || (wakeup.task_id.is_none() && task.state != TaskState::Waiting)
         {
             return Err(StoreError::Invalid(format!(
@@ -261,13 +261,6 @@ pub(super) fn cancel_wakeups(connection: &Connection, task_id: &str) -> StoreRes
     Ok(())
 }
 
-fn is_terminal(state: TaskState) -> bool {
-    matches!(
-        state,
-        TaskState::Completed | TaskState::Failed | TaskState::Cancelled
-    )
-}
-
 pub(super) fn get_task(connection: &Connection, id: &str) -> StoreResult<Option<Task>> {
     let Some(input) = connection
         .query_row(
@@ -333,7 +326,7 @@ pub(super) fn get_task(connection: &Connection, id: &str) -> StoreResult<Option<
             _ => {}
         }
     }
-    if !is_terminal(task.state) {
+    if !task.state.is_terminal() {
         let running = connection
             .query_row(
                 "SELECT EXISTS (SELECT 1 FROM wakeups WHERE task_id = ? AND state = 'running')",

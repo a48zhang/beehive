@@ -135,7 +135,7 @@ async fn separate_connections_race_then_fence_expired_holder() {
 }
 
 #[tokio::test]
-async fn forks_pin_effective_history_and_import_is_atomic() {
+async fn forks_pin_effective_history_across_generations() {
     let store = SqliteStore::open(":memory:").unwrap();
     store.submit(submission("first", "root"), 1).await.unwrap();
     let fork = store
@@ -154,33 +154,21 @@ async fn forks_pin_effective_history_and_import_is_atomic() {
         .submit(submission("fork-work", "fork"), 3)
         .await
         .unwrap();
-    let checkpoint = BlobRef {
-        key: "opaque".into(),
-        media_type: "application/json".into(),
-        size: 12,
-    };
-    let imported = store
-        .import_session(
-            child("nested", Some("fork"), Some(2)),
-            checkpoint.clone(),
-            4,
-        )
+    let nested = store
+        .create_session(child("nested", Some("fork"), Some(2)), 4)
         .await
         .unwrap();
-    assert_eq!(imported.revision, 3);
+    assert_eq!(nested.revision, 2);
+    store
+        .submit(submission("nested-work", "nested"), 5)
+        .await
+        .unwrap();
     let history = store.list_events("nested", 0, 10).await.unwrap();
     let locations: Vec<_> = history
         .iter()
         .map(|event| (event.session_id.as_str(), event.sequence))
         .collect();
     assert_eq!(locations, [("root", 1), ("fork", 2), ("nested", 3)]);
-    assert_eq!(
-        history[2].kind,
-        EventKind::Checkpoint {
-            engine: "pi".into(),
-            blob: checkpoint
-        }
-    );
     assert_eq!(
         store.list_events("nested", 1, 1).await.unwrap(),
         history[1..2]

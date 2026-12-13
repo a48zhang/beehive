@@ -22,18 +22,7 @@ fn new_session(id: &str, fork_at: Option<i64>) -> NewSession {
 async fn verify(store: &dyn Store, blobs: &dyn BlobStore) -> StoreResult<()> {
     let attachment = blobs.put("text/plain", b"hello".to_vec()).await?;
     assert_eq!(blobs.get(&attachment).await?, Some(b"hello".to_vec()));
-    store
-        .import_session(new_session("old-pi", None), attachment.clone(), 10)
-        .await?;
-    let imported = store.list_events("old-pi", 0, 5).await?;
-    assert_eq!(imported.len(), 1);
-    assert_eq!(
-        imported[0].kind,
-        EventKind::Checkpoint {
-            engine: "pi".into(),
-            blob: attachment
-        }
-    );
+    store.create_session(new_session("empty", None), 10).await?;
     assert!(store.claim(10, 10).await?.is_none());
 
     let original = Submission {
@@ -203,7 +192,7 @@ async fn verify(store: &dyn Store, blobs: &dyn BlobStore) -> StoreResult<()> {
             .into_iter()
             .map(|s| s.id)
             .collect::<Vec<_>>(),
-        ["old-pi", "parent"]
+        ["empty", "parent"]
     );
 
     let retry = Submission {
@@ -250,7 +239,6 @@ async fn verify(store: &dyn Store, blobs: &dyn BlobStore) -> StoreResult<()> {
 }
 
 #[tokio::test]
-#[ignore = "requires Node.js with node:sqlite"]
 async fn rust_client_round_trips_through_worker() -> StoreResult<()> {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../cloudflare/test-support/http-fixture.mjs");

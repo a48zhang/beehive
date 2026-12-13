@@ -204,7 +204,7 @@ impl<'a> SessionTools<'a> {
                     );
                 }
                 let pending = NewSession {
-                    id: pi_runtime::store::id(),
+                    id: beehive_core::id(),
                     parent_id: Some(current.clone()),
                     fork_at,
                     config: self.turn.session.config.clone(),

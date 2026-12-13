@@ -1,0 +1,204 @@
+//! Channel control commands are RPC operations, never model prompts.
+use super::*;
+
+enum ControlCommand<'a> {
+    New(&'a str),
+    Model(&'a str),
+    Compact(&'a str),
+}
+
+impl<'a> ControlCommand<'a> {
+    fn parse(message: &'a str) -> Option<Self> {
+        let text = message.trim();
+        let (name, arguments) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+        let arguments = arguments.trim();
+        match name {
+            "/new" => Some(Self::New(arguments)),
+            "/model" => Some(Self::Model(arguments)),
+            "/compact" => Some(Self::Compact(arguments)),
+            _ => None,
+        }
+    }
+}
+
+impl Rpc {
+    /// Invoke a Pi control command without routing it through the agent.
+    pub async fn execute_control(&mut self, message: &str) -> Option<Result<String>> {
+        let command = ControlCommand::parse(message)?;
+        Some(self.apply_control(command).await)
+    }
+
+    async fn apply_control(&mut self, command: ControlCommand<'_>) -> Result<String> {
+        match command {
+            ControlCommand::Model(arguments) => {
+                let state = self.command("get_state", json!({})).await?;
+                let available = self.command("get_available_models", json!({})).await?;
+                let models = available["models"]
+                    .as_array()
+                    .context("Pi returned no model list")?;
+                if arguments.is_empty() {
+                    let model = &state["model"];
+                    let mut reply = format!(
+                        "当前模型：{}/{}\n用法：/model <provider>/<modelId>\n可用模型：",
+                        model["provider"].as_str().unwrap_or("?"),
+                        model["id"].as_str().unwrap_or("?")
+                    );
+                    for model in models {
+                        if let (Some(provider), Some(id)) =
+                            (model["provider"].as_str(), model["id"].as_str())
+                        {
+                            reply.push_str(&format!("\n{provider}/{id}"));
+                        }
+                    }
+                    return Ok(reply);
+                }
+                let fields: Vec<_> = arguments.split_whitespace().collect();
+                ensure!(
+                    fields.len() <= 2,
+                    "用法：/model <provider>/<modelId> 或 /model <provider> <modelId>"
+                );
+                let matches: Vec<_> = models
+                    .iter()
+                    .filter(|model| {
+                        let (Some(provider), Some(id)) =
+                            (model["provider"].as_str(), model["id"].as_str())
+                        else {
+                            return false;
+                        };
+                        match fields.as_slice() {
+                            [selector] => {
+                                *selector == id || *selector == format!("{provider}/{id}")
+                            }
+                            [wanted_provider, wanted_id] => {
+                                *wanted_provider == provider && *wanted_id == id
+                            }
+                            _ => false,
+                        }
+                    })
+                    .collect();
+                ensure!(
+                    !matches.is_empty(),
+                    "未找到模型：{arguments}。发送 /model 查看可用模型。"
+                );
+                ensure!(
+                    matches.len() == 1,
+                    "模型名称不唯一，请使用 /model <provider>/<modelId>。"
+                );
+                let model = matches[0];
+                self.command(
+                    "set_model",
+                    json!({"provider":model["provider"],"modelId":model["id"]}),
+                )
+                .await?;
+                Ok(format!(
+                    "已切换模型：{}/{}",
+                    model["provider"].as_str().unwrap(),
+                    model["id"].as_str().unwrap()
+                ))
+            }
+            ControlCommand::Compact(instructions) => {
+                let mut fields = json!({});
+                if !instructions.is_empty() {
+                    fields["customInstructions"] = json!(instructions);
+                }
+                // Compaction may call the provider, but never enters prompt/run.
+                let result = self.command("compact", fields).await?;
+                let before = result["tokensBefore"].as_u64();
+                let after = result["estimatedTokensAfter"].as_u64();
+                Ok(match (before, after) {
+                    (Some(before), Some(after)) => {
+                        format!("会话已压缩：{before} → 约 {after} tokens。")
+                    }
+                    _ => "会话已压缩。".into(),
+                })
+            }
+            ControlCommand::New(arguments) => {
+                ensure!(arguments.is_empty(), "用法：/new");
+                let response = self.command("new_session", json!({})).await?;
+                ensure!(response["cancelled"] != true, "New session cancelled");
+                Ok("已新建会话。".into())
+            }
+        }
+    }
+
+    /// Read Pi's native snapshot from the private directory owned by this run.
+    pub async fn native_checkpoint(&mut self, session_dir: &Path) -> Result<Vec<u8>> {
+        let path = self.native_session_file(session_dir).await?;
+        Ok(self.read_checkpoint_file(&path).await?.into_bytes())
+    }
+
+    pub async fn native_session_file(&mut self, session_dir: &Path) -> Result<PathBuf> {
+        let state = self.command("get_state", json!({})).await?;
+        let path = PathBuf::from(
+            state["sessionFile"]
+                .as_str()
+                .context("Pi returned no session file")?,
+        );
+        ensure!(
+            path.parent() == Some(session_dir),
+            "Pi session path outside execution directory"
+        );
+        Ok(path)
+    }
+
+    async fn read_checkpoint_file(&mut self, path: &Path) -> Result<String> {
+        if let Ok(metadata) = tokio::fs::symlink_metadata(path).await {
+            ensure!(metadata.is_file(), "Pi session path must be a regular file");
+        }
+        match tokio::fs::read_to_string(path).await {
+            Ok(text) => Ok(text),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // Pi lazily creates files only after a conversation starts. Build
+                // a valid v3 snapshot from native state/entries instead
+                // of saving an empty string or creating Pi's file behind its back.
+                let state = self.command("get_state", json!({})).await?;
+                let session_id = state["sessionId"]
+                    .as_str()
+                    .context("Pi returned no session ID")?;
+                let entries = self.command("get_entries", json!({})).await?;
+                let header = json!({"type":"session","version":3,"id":session_id,
+                    "timestamp":chrono::Utc::now().to_rfc3339(),"cwd":self.cwd});
+                let mut transcript = format!("{header}\n");
+                for entry in entries["entries"]
+                    .as_array()
+                    .context("Pi returned no session entries")?
+                {
+                    transcript.push_str(&serde_json::to_string(entry)?);
+                    transcript.push('\n');
+                }
+                Ok(transcript)
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_exact_builtin_command_names_are_intercepted() {
+        assert!(matches!(
+            ControlCommand::parse(" /new\n"),
+            Some(ControlCommand::New(""))
+        ));
+        assert!(matches!(
+            ControlCommand::parse("/model\tprovider/model"),
+            Some(ControlCommand::Model("provider/model"))
+        ));
+        assert!(matches!(
+            ControlCommand::parse("/compact 保留关键决策"),
+            Some(ControlCommand::Compact("保留关键决策"))
+        ));
+        for text in [
+            "hello /new",
+            "/newspaper",
+            "/modelish",
+            "/compactly",
+            "/skill:example",
+            "/handled",
+        ] {
+            assert!(ControlCommand::parse(text).is_none());
+        }
+    }
+}

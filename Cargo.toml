@@ -7,11 +7,10 @@ members = [
     "crates/beehive-engine",
     "crates/beehive-sqlite",
     "crates/beehive-worker",
-    "crates/pi-channel-core",
-    "crates/pi-runtime",
-    "crates/pi-qq",
+    "crates/beehive-channel",
+    "crates/beehive-qq",
 ]
-default-members = ["crates/beehive-app", "crates/pi-runtime", "crates/pi-qq"]
+default-members = ["crates/beehive-app", "crates/beehive-qq"]
 
 [workspace.package]
 version = "0.3.0"
@@ -21,13 +20,11 @@ rust-version = "1.88"
 [workspace.dependencies]
 beehive-core = { path = "crates/beehive-core" }
 async-trait = "0.1"
-pi-channel-core = { path = "crates/pi-channel-core" }
+beehive-channel = { path = "crates/beehive-channel" }
 anyhow = "1"
 axum = "0.8"
 chrono = { version = "0.4", features = ["serde"] }
-chrono-tz = "0.10"
 clap = { version = "4", features = ["derive", "env"] }
-cron = "0.15"
 dotenvy = "0.15"
 fs2 = "0.4"
 futures-util = { version = "0.3", features = ["sink"] }

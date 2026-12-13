@@ -4,6 +4,10 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub fn id() -> String {
+    format!("{:032x}", rand::random::<u128>())
+}
+
 /// Milliseconds since the Unix epoch.
 pub type Timestamp = i64;
 /// Portable SQLite and Cloudflare D1 schema.
@@ -181,6 +185,12 @@ pub enum TaskState {
     Cancelled,
 }
 
+impl TaskState {
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Task {
     pub id: String,
@@ -311,13 +321,6 @@ pub trait Store: Send + Sync {
     async fn submit(&self, submission: Submission, now: Timestamp) -> StoreResult<String>;
 
     async fn create_session(&self, session: NewSession, now: Timestamp) -> StoreResult<Session>;
-    /// Atomically create a session with its initial Pi checkpoint.
-    async fn import_session(
-        &self,
-        session: NewSession,
-        checkpoint: BlobRef,
-        now: Timestamp,
-    ) -> StoreResult<Session>;
     async fn get_session(&self, id: &str) -> StoreResult<Option<Session>>;
     /// Return sessions by ID, starting strictly after the supplied cursor.
     async fn list_sessions(&self, after: Option<&str>, limit: u32) -> StoreResult<Vec<Session>>;

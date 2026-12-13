@@ -1,6 +1,6 @@
 # Cloudflare 存储
 
-Cloudflare Worker 提供远程存储接口。D1 保存会话、事件和唤醒租约，R2 保存按 SHA-256 寻址的附件和检查点。运行 Pi 或 OpenAI 兼容引擎的 `beehive worker` 进程可以部署在自己的机器上，多个进程可使用同一套 D1/R2 存储。
+Cloudflare Worker 通过 `POST /store` 提供远程存储操作，并通过 `GET/PUT /blobs/<sha256>` 读写文件。D1 保存会话、事件和唤醒租约，R2 保存按 SHA-256 寻址的附件和检查点。运行 Pi 或 OpenAI 兼容引擎的 `beehive worker` 进程可以部署在自己的机器上，多个进程可使用同一套 D1/R2 存储。
 
 ## 部署存储服务
 
@@ -43,7 +43,7 @@ beehive init --engine pi
 beehive serve
 ```
 
-`serve` 在本机提供 QQ 兼容 RPC 并运行执行进程。只需要运行执行进程的机器可以使用 `beehive worker`。引擎所需的 Pi 配置、模型凭据和运行权限配置在执行进程所在的机器上。Cloudflare 存储令牌和供 `pi-qq` 使用的本机 RPC 令牌分别配置。
+`serve` 在本机提供 通道 RPC 并运行执行进程。只需要运行执行进程的机器可以使用 `beehive worker`。引擎所需的 Pi 配置、模型凭据和运行权限配置在执行进程所在的机器上。Cloudflare 存储令牌和供 `beehive-qq` 使用的本机 RPC 令牌分别配置。
 
 在另一终端使用相同的存储配置提交消息并查询历史。为消息指定稳定的 `--key`，即可在重试同一会话和消息时取回原任务 ID。
 
@@ -66,5 +66,5 @@ node --test cloudflare/test/store.test.mjs
 使用同一套本地绑定验证 Rust 客户端通过 HTTP 访问存储。
 
 ```bash
-cargo test -p beehive-cloud --test http_roundtrip -- --ignored
+cargo test -p beehive-cloud --test http_roundtrip
 ```

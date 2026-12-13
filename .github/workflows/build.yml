@@ -1,0 +1,140 @@
+name: Build and publish
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v[0-9]*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type == 'branch' }}
+
+env:
+  RUSTUP_TOOLCHAIN: 1.88.0
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt,clippy
+      - run: ./scripts/check.sh
+
+  binaries:
+    strategy:
+      matrix:
+        arch: [amd64, arm64]
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    steps:
+      - uses: actions/checkout@v6
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - run: cargo build --locked --release --bin beehive --bin beehive-qq
+      - name: Package binaries
+        run: |
+          archive=beehive-linux-${{ matrix.arch }}.tar.gz
+          tar -czf "$archive" -C target/release beehive beehive-qq
+          sha256sum "$archive" > "$archive.sha256"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: beehive-linux-${{ matrix.arch }}
+          path: beehive-linux-*.tar.gz*
+          compression-level: 0
+          if-no-files-found: error
+
+  image:
+    needs: [check, binaries]
+    strategy:
+      matrix:
+        arch: [amd64, arm64]
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          name: beehive-linux-${{ matrix.arch }}
+          path: dist
+      - name: Build from the verified archive
+        run: |
+          sha256sum --check beehive-linux-*.tar.gz.sha256
+          tar -xzf beehive-linux-${{ matrix.arch }}.tar.gz
+          docker build -f ../Dockerfile -t beehive:local \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" .
+        working-directory: dist
+      - name: Test Pi and the channel RPC without external services
+        run: |
+          docker run --rm -i --network none beehive:local bash -se <<'SMOKE'
+          test "$(id -u)" -ne 0
+          pi --version
+          beehive init
+          beehive-qq init
+          echo '{"app_id":"123","client_secret":"test"}' > ~/.local/share/beehive-qq/credentials.json
+          beehive serve &
+          for _ in {1..30}; do
+            sleep 0.5
+            if beehive-qq check; then exit 0; fi
+          done
+          exit 1
+          SMOKE
+      - name: Push the tested image
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          image="ghcr.io/${GITHUB_REPOSITORY,,}:sha-$GITHUB_SHA-${{ matrix.arch }}"
+          docker tag beehive:local "$image"
+          docker push "$image"
+
+  manifest:
+    needs: image
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    permissions:
+      packages: write
+    steps:
+      - name: Publish multi-platform tags
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          tag=latest
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then tag="$GITHUB_REF_NAME"; fi
+          docker buildx imagetools create -t "$image:$tag" -t "$image:sha-$GITHUB_SHA" \
+            "$image:sha-$GITHUB_SHA-amd64" "$image:sha-$GITHUB_SHA-arm64"
+
+  release:
+    needs: manifest
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: beehive-linux-*
+          merge-multiple: true
+      - name: Attach both archives and checksums to the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" beehive-linux-*.tar.gz* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes beehive-linux-*.tar.gz*
+          fi
